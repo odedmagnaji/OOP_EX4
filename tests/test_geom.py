@@ -76,6 +76,26 @@ class TestPerspectiveTransformer:
         with pytest.raises(ConfigurationError):
             PerspectiveTransformer(collinear_src, dst, bev_size=(100, 100))
 
+    def test_duplicate_dst_points_and_invalid_normalized_config_raise(self) -> None:
+        src = np.array(
+            [[10.0, 200.0], [310.0, 200.0], [220.0, 120.0], [100.0, 120.0]],
+            dtype=np.float32,
+        )
+        dup_dst = np.array(
+            [[0.0, 100.0], [0.0, 100.0], [100.0, 0.0], [0.0, 0.0]], dtype=np.float32
+        )
+        with pytest.raises(ConfigurationError):
+            PerspectiveTransformer(src, dup_dst, bev_size=(100, 100))
+
+        collinear_norm = np.array(
+            [[0.1, 0.5], [0.5, 0.5], [0.9, 0.5], [0.3, 0.2]], dtype=np.float32
+        )
+        with pytest.raises(ConfigurationError):
+            PerspectiveTransformer.from_normalized(320, 240, src_norm=collinear_norm)
+
+        with pytest.raises(ConfigurationError):
+            PerspectiveTransformer.from_normalized(320, 240, dst_margin_ratio=0.45)
+
     def test_invalid_warp_image_raises_invalid_frame_error(self) -> None:
         transformer = PerspectiveTransformer.from_normalized(320, 240)
         with pytest.raises(InvalidFrameError):
@@ -176,6 +196,16 @@ class TestLaneMath:
         assert geom.heading_error_rad == pytest.approx(0.0)
         assert geom.confidence == pytest.approx(0.9)
 
+    def test_empty_y_coords_handling_in_evaluate_and_merge(self) -> None:
+        coeffs = np.array([0.0, 1.0, 100.0])
+        empty_y = np.empty((0,), dtype=np.float64)
+        evaluated = LaneMath.evaluate_x(coeffs, empty_y)
+        assert evaluated.shape == (0,)
+        assert evaluated.dtype == np.float64
+
+        with pytest.raises(LaneDetectionError):
+            LaneMath.merge_lane_lines(coeffs, None, empty_y, lane_width_px=100.0)
+
 
 class TestBicycleKinematicsModel:
     def test_straight_motion_advances_along_heading(self) -> None:
@@ -246,3 +276,25 @@ class TestBicycleKinematicsModel:
             model.step(state, cmd, dt_sec=0.0)
         with pytest.raises(SimulationBoundsError):
             model.step(state, cmd, dt_sec=-0.1)
+
+    def test_extreme_steering_and_zero_speed_edge_cases(self) -> None:
+        model = BicycleKinematicsModel(
+            wheelbase_m=0.12,
+            max_steering_rad=math.radians(30.0),
+            max_speed_mps=2.5,
+            steering_tau_sec=0.0,
+            speed_tau_sec=0.0,
+        )
+        stationary = VehicleState(x=1.0, y=2.0, heading_rad=0.2, velocity_mps=0.0)
+        full_right_stop = ControlCommand(wheel=100.0, speed=0.0)
+        next_stationary = model.step(stationary, full_right_stop, dt_sec=0.1)
+        assert next_stationary.x == pytest.approx(1.0)
+        assert next_stationary.y == pytest.approx(2.0)
+        assert next_stationary.heading_rad == pytest.approx(0.2)
+        assert next_stationary.velocity_mps == pytest.approx(0.0)
+        assert next_stationary.steering_angle_rad == pytest.approx(-math.radians(30.0))
+
+        full_left_max = ControlCommand(wheel=0.0, speed=100.0)
+        steer_target, speed_target = model.command_to_targets(full_left_max)
+        assert steer_target == pytest.approx(math.radians(30.0))
+        assert speed_target == pytest.approx(2.5)

@@ -141,6 +141,30 @@ class TestLaneGeometry:
         )
         assert lane.centerline_points.shape == (0, 2)
 
+    def test_empty_and_invalid_optional_boundary_points(self) -> None:
+        empty_pts = np.empty((0, 2), dtype=np.float64)
+        lane = LaneGeometry(
+            centerline_points=empty_pts,
+            poly_coeffs=np.array([0.0, 160.0]),
+            lateral_offset=0.0,
+            heading_error_rad=0.0,
+            confidence=0.5,
+            left_points=empty_pts,
+            right_points=empty_pts,
+        )
+        assert lane.left_points is not None and lane.left_points.shape == (0, 2)
+        assert lane.right_points is not None and lane.right_points.shape == (0, 2)
+
+        with pytest.raises(LaneDetectionError):
+            LaneGeometry(
+                centerline_points=empty_pts,
+                poly_coeffs=np.array([0.0, 160.0]),
+                lateral_offset=0.0,
+                heading_error_rad=0.0,
+                confidence=0.5,
+                left_points=np.zeros((2, 3), dtype=np.float64),
+            )
+
     @pytest.mark.parametrize(
         "kwargs",
         [
@@ -196,6 +220,18 @@ class TestControlCommand:
         assert stopped.wheel == 50.0
         assert stopped.speed == 0.0
         assert stopped.frame_index == 9
+
+    def test_control_command_rejects_booleans_and_non_finite_clamped(self) -> None:
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand(wheel=True, speed=50.0)  # type: ignore[arg-type]
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand(wheel=50.0, speed=False)  # type: ignore[arg-type]
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand(wheel=50.0, speed=50.0, frame_index=True)  # type: ignore[arg-type]
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand.clamped(wheel=float("nan"), speed=50.0)
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand.clamped(wheel=50.0, speed=float("inf"))
 
     @pytest.mark.parametrize(
         "wheel,speed,frame_index,timestamp_sec",
@@ -278,6 +314,17 @@ class TestVehicleStateAndRaceMetrics:
             RaceMetrics(mean_abs_lateral_offset=0.5, max_abs_lateral_offset=0.2)
         with pytest.raises(ConfigurationError):
             RaceMetrics(lap_times_sec=(-1.0,))
+
+    def test_race_metrics_exact_boundary_criteria(self) -> None:
+        at_limit = RaceMetrics(
+            elapsed_sec=60.0,
+            laps_completed=1,
+            off_track_frames=0,
+            mean_abs_lateral_offset=0.25,
+            max_abs_lateral_offset=0.25,
+        )
+        assert at_limit.passed_min_criteria is True
+        assert RaceMetrics().passed_min_criteria is False
 
 
 class TestAbstractInterfaces:
