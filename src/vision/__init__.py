@@ -1,1 +1,9 @@
 """Real-time vectorized computer vision for lane detection and HUD overlay."""
+
+from src.vision.lane_detector import ClassicalLaneDetector
+from src.vision.preprocessor import LaneImagePreprocessor
+
+__all__ = [
+    "ClassicalLaneDetector",
+    "LaneImagePreprocessor",
+]

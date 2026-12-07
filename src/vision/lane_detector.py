@@ -1,0 +1,254 @@
+"""Classical histogram + sliding-window lane detector in Bird's-Eye View."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from src.core.exceptions import ConfigurationError, InvalidFrameError, LaneDetectionError
+from src.core.interfaces import LaneDetector
+from src.core.models import FramePacket, LaneGeometry
+from src.geom.lane_math import LaneMath
+from src.vision.preprocessor import LaneImagePreprocessor
+
+
+def _validate_positive_int(value: int, name: str, *, min_val: int = 1) -> int:
+    """Validate an integer >= ``min_val`` (excluding ``bool``)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_val:
+        raise ConfigurationError(f"{name} must be an integer >= {min_val}, got {value}.")
+    return value
+
+
+class ClassicalLaneDetector(LaneDetector):
+    """Histogram and sliding-window lane detector operating in BEV space.
+
+    Uses ``LaneImagePreprocessor`` for vectorized BEV segmentation and
+    ``LaneMath`` for polynomial fitting, single-boundary extrapolation, and
+    normalized control-error computation.
+    """
+
+    def __init__(
+        self,
+        preprocessor: LaneImagePreprocessor,
+        lane_math: LaneMath | None = None,
+        *,
+        num_windows: int = 9,
+        window_margin_px: int = 40,
+        min_pixels_recenter: int = 20,
+        min_lane_pixels: int = 30,
+        lane_width_px: float = 160.0,
+        min_lane_separation_px: int = 40,
+    ) -> None:
+        """Configure the sliding-window detector and geometry math helper.
+
+        Args:
+            preprocessor: Preprocessor providing BEV binary lane masks.
+            lane_math: Optional ``LaneMath`` instance; defaults to ``LaneMath()``.
+            num_windows: Number of vertical sliding windows (``>= 3``).
+            window_margin_px: Half-width of each sliding window in pixels (``>= 5``).
+            min_pixels_recenter: Minimum pixels in a window to recenter the next window.
+            min_lane_pixels: Minimum total pixels required per lane boundary.
+            lane_width_px: Nominal BEV lane width in pixels for single-line extrapolation.
+            min_lane_separation_px: Minimum horizontal distance between left and right
+                histogram peaks to treat them as distinct lane boundaries.
+        """
+        if not isinstance(preprocessor, LaneImagePreprocessor):
+            raise ConfigurationError(
+                "preprocessor must be an instance of LaneImagePreprocessor."
+            )
+        if lane_math is not None and not isinstance(lane_math, LaneMath):
+            raise ConfigurationError("lane_math must be an instance of LaneMath.")
+
+        self._preprocessor = preprocessor
+        self._lane_math = lane_math if lane_math is not None else LaneMath()
+        self._num_windows = _validate_positive_int(num_windows, "num_windows", min_val=3)
+        self._window_margin_px = _validate_positive_int(
+            window_margin_px, "window_margin_px", min_val=5
+        )
+        self._min_pixels_recenter = _validate_positive_int(
+            min_pixels_recenter, "min_pixels_recenter", min_val=1
+        )
+        self._min_lane_pixels = _validate_positive_int(
+            min_lane_pixels, "min_lane_pixels", min_val=3
+        )
+        if isinstance(lane_width_px, bool) or not isinstance(lane_width_px, (int, float)) or lane_width_px <= 0.0:
+            raise ConfigurationError(
+                f"lane_width_px must be > 0, got {lane_width_px}."
+            )
+        self._lane_width_px = float(lane_width_px)
+        self._min_lane_separation_px = _validate_positive_int(
+            min_lane_separation_px, "min_lane_separation_px", min_val=1
+        )
+
+    def detect(self, frame: FramePacket) -> LaneGeometry:
+        """Detect lane centerline geometry from ``frame`` in BEV coordinates.
+
+        Returns a valid ``LaneGeometry`` with ``confidence=0.0`` when the frame
+        contains insufficient lane pixels or cannot be fitted reliably.
+
+        Raises:
+            InvalidFrameError: If ``frame`` is not a ``FramePacket``.
+        """
+        if not isinstance(frame, FramePacket):
+            raise InvalidFrameError(
+                f"frame must be a FramePacket, got {type(frame).__name__}."
+            )
+
+        binary_bev = self._preprocessor.preprocess(frame)
+        bev_h, bev_w = binary_bev.shape
+        nonzero_y, nonzero_x = np.nonzero(binary_bev)
+
+        if nonzero_x.size < self._min_lane_pixels:
+            return self._empty_geometry(bev_w)
+
+        midpoint = bev_w // 2
+        histogram = np.sum(binary_bev[bev_h // 2 :, :] > 0, axis=0)
+        if int(np.max(histogram)) == 0:
+            histogram = np.sum(binary_bev > 0, axis=0)
+
+        left_peak_val = int(np.max(histogram[:midpoint])) if midpoint > 0 else 0
+        right_peak_val = int(np.max(histogram[midpoint:])) if midpoint < bev_w else 0
+
+        left_base = int(np.argmax(histogram[:midpoint])) if left_peak_val > 0 else None
+        right_base = (
+            int(np.argmax(histogram[midpoint:])) + midpoint
+            if right_peak_val > 0
+            else None
+        )
+
+        # If both peaks collapse onto the same central marking, treat as one line.
+        if (
+            left_base is not None
+            and right_base is not None
+            and (right_base - left_base) < self._min_lane_separation_px
+        ):
+            if right_peak_val >= left_peak_val:
+                left_base = None
+            else:
+                right_base = None
+
+        left_pts = (
+            self._sliding_window_points(nonzero_x, nonzero_y, left_base, bev_h)
+            if left_base is not None
+            else np.empty((0, 2), dtype=np.float64)
+        )
+        right_pts = (
+            self._sliding_window_points(nonzero_x, nonzero_y, right_base, bev_h)
+            if right_base is not None
+            else np.empty((0, 2), dtype=np.float64)
+        )
+
+        left_coeffs = self._try_fit(left_pts)
+        right_coeffs = self._try_fit(right_pts)
+
+        if left_coeffs is None and right_coeffs is None:
+            return self._empty_geometry(bev_w)
+
+        y_min = float(np.min(nonzero_y))
+        y_max = float(np.max(nonzero_y))
+        if abs(y_max - y_min) <= 1e-6:
+            return self._empty_geometry(bev_w)
+
+        ys = np.linspace(y_max, y_min, self._lane_math.num_samples, dtype=np.float64)
+        try:
+            center_pts, is_extrapolated = LaneMath.merge_lane_lines(
+                left_coeffs,
+                right_coeffs,
+                ys,
+                lane_width_px=self._lane_width_px,
+            )
+            confidence = self._compute_confidence(
+                left_pts, right_pts, is_extrapolated, bev_h
+            )
+            return self._lane_math.analyze_centerline(
+                center_pts,
+                image_width=bev_w,
+                image_height=bev_h,
+                confidence=confidence,
+                left_points=left_pts if left_pts.shape[0] > 0 else None,
+                right_points=right_pts if right_pts.shape[0] > 0 else None,
+                is_extrapolated=is_extrapolated,
+            )
+        except LaneDetectionError:
+            return self._empty_geometry(bev_w)
+
+    def _sliding_window_points(
+        self,
+        nonzero_x: np.ndarray,
+        nonzero_y: np.ndarray,
+        base_x: int,
+        image_height: int,
+    ) -> np.ndarray:
+        """Collect ``(N, 2)`` ``(x, y)`` lane points using vertical sliding windows."""
+        window_height = max(1, image_height // self._num_windows)
+        current_x = base_x
+        selected_indices: list[np.ndarray] = []
+
+        for window_idx in range(self._num_windows):
+            win_y_high = image_height - window_idx * window_height
+            win_y_low = max(0, win_y_high - window_height)
+            win_x_low = current_x - self._window_margin_px
+            win_x_high = current_x + self._window_margin_px
+
+            in_window = (
+                (nonzero_y >= win_y_low)
+                & (nonzero_y < win_y_high)
+                & (nonzero_x >= win_x_low)
+                & (nonzero_x < win_x_high)
+            )
+            good_inds = np.flatnonzero(in_window)
+            if good_inds.size > 0:
+                selected_indices.append(good_inds)
+                if good_inds.size >= self._min_pixels_recenter:
+                    current_x = int(np.mean(nonzero_x[good_inds]))
+
+        if not selected_indices:
+            return np.empty((0, 2), dtype=np.float64)
+
+        merged = np.concatenate(selected_indices)
+        if merged.size < self._min_lane_pixels:
+            return np.empty((0, 2), dtype=np.float64)
+        return np.column_stack((nonzero_x[merged], nonzero_y[merged])).astype(np.float64)
+
+    def _try_fit(self, points: np.ndarray) -> np.ndarray | None:
+        """Attempt polynomial fit on ``points``, returning ``None`` if insufficient."""
+        if points.shape[0] < self._min_lane_pixels:
+            return None
+        try:
+            return self._lane_math.fit_polynomial(points, degree=self._lane_math.degree)
+        except LaneDetectionError:
+            return None
+
+    def _compute_confidence(
+        self,
+        left_pts: np.ndarray,
+        right_pts: np.ndarray,
+        is_extrapolated: bool,
+        bev_height: int,
+    ) -> float:
+        """Compute detection confidence in ``(0.0, 1.0]`` from pixel support and span."""
+        total_pts = left_pts.shape[0] + right_pts.shape[0]
+        pixel_score = min(1.0, total_pts / float(self._min_lane_pixels * 8))
+
+        all_y = (
+            np.concatenate([pts[:, 1] for pts in (left_pts, right_pts) if pts.shape[0] > 0])
+        )
+        span_score = min(1.0, float(np.ptp(all_y)) / max(1.0, 0.5 * float(bev_height)))
+        base_conf = 0.5 * pixel_score + 0.5 * span_score
+        if is_extrapolated:
+            base_conf *= 0.75
+        return float(np.clip(max(0.2, base_conf), 0.0, 1.0))
+
+    @staticmethod
+    def _empty_geometry(bev_width: int) -> LaneGeometry:
+        """Return a safe fallback ``LaneGeometry`` with ``confidence=0.0``."""
+        return LaneGeometry(
+            centerline_points=np.empty((0, 2), dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, float(bev_width) / 2.0], dtype=np.float64),
+            lateral_offset=0.0,
+            heading_error_rad=0.0,
+            confidence=0.0,
+            left_points=None,
+            right_points=None,
+            curvature_rad_inv=0.0,
+            is_extrapolated=False,
+        )
