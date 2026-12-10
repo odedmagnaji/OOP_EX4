@@ -54,32 +54,38 @@ class PIDLaneController(DrivingController):
         min_dt_sec: float = 1e-4,
     ) -> None:
         """Initialize PID gains, anti-windup limits, and adaptive speed parameters."""
-        self._kp = _validate_non_negative(kp, "kp")
-        self._ki = _validate_non_negative(ki, "ki")
-        self._kd = _validate_non_negative(kd, "kd")
-        self._lateral_weight = _validate_non_negative(lateral_weight, "lateral_weight")
-        self._heading_weight = _validate_non_negative(heading_weight, "heading_weight")
-        self._integral_limit = _validate_non_negative(integral_limit, "integral_limit")
+        self._kp: float = _validate_non_negative(kp, "kp")
+        self._ki: float = _validate_non_negative(ki, "ki")
+        self._kd: float = _validate_non_negative(kd, "kd")
+        self._lateral_weight: float = _validate_non_negative(
+            lateral_weight, "lateral_weight"
+        )
+        self._heading_weight: float = _validate_non_negative(
+            heading_weight, "heading_weight"
+        )
+        self._integral_limit: float = _validate_non_negative(
+            integral_limit, "integral_limit"
+        )
 
         alpha = _validate_non_negative(derivative_alpha, "derivative_alpha")
         if alpha == 0.0 or alpha > 1.0:
             raise ConfigurationError(
                 f"derivative_alpha must be in (0.0, 1.0], got {derivative_alpha}."
             )
-        self._derivative_alpha = alpha
+        self._derivative_alpha: float = alpha
 
-        self._min_speed = _validate_non_negative(min_speed, "min_speed")
-        self._max_speed = _validate_non_negative(max_speed, "max_speed")
+        self._min_speed: float = _validate_non_negative(min_speed, "min_speed")
+        self._max_speed: float = _validate_non_negative(max_speed, "max_speed")
         if self._max_speed > 100.0 or self._min_speed > self._max_speed:
             raise ConfigurationError(
                 f"Speed bounds must satisfy 0 <= min_speed ({self._min_speed}) <= "
                 f"max_speed ({self._max_speed}) <= 100."
             )
 
-        self._error_speed_gain = _validate_non_negative(
+        self._error_speed_gain: float = _validate_non_negative(
             error_speed_gain, "error_speed_gain"
         )
-        self._curvature_speed_gain = _validate_non_negative(
+        self._curvature_speed_gain: float = _validate_non_negative(
             curvature_speed_gain, "curvature_speed_gain"
         )
 
@@ -88,21 +94,21 @@ class PIDLaneController(DrivingController):
             raise ConfigurationError(
                 f"min_confidence must be in [0.0, 1.0], got {min_confidence}."
             )
-        self._min_confidence = conf
+        self._min_confidence: float = conf
 
         low_spd = _validate_non_negative(low_confidence_speed, "low_confidence_speed")
         if low_spd > 100.0:
             raise ConfigurationError(
                 f"low_confidence_speed must be <= 100.0, got {low_confidence_speed}."
             )
-        self._low_confidence_speed = low_spd
+        self._low_confidence_speed: float = low_spd
 
         def_dt = _validate_non_negative(default_dt_sec, "default_dt_sec")
         min_dt = _validate_non_negative(min_dt_sec, "min_dt_sec")
         if def_dt <= 0.0 or min_dt <= 0.0:
             raise ConfigurationError("default_dt_sec and min_dt_sec must be > 0.")
-        self._default_dt_sec = def_dt
-        self._min_dt_sec = min_dt
+        self._default_dt_sec: float = def_dt
+        self._min_dt_sec: float = min_dt
 
         self._integral: float = 0.0
         self._prev_error: float | None = None
@@ -146,10 +152,11 @@ class PIDLaneController(DrivingController):
             dt_sec = self._default_dt_sec
         else:
             dt_sec = max(self._min_dt_sec, ts - self._prev_timestamp_sec)
-        self._prev_timestamp_sec = ts
+        if self._prev_timestamp_sec is None or ts > self._prev_timestamp_sec:
+            self._prev_timestamp_sec = ts
 
         if lane.confidence < self._min_confidence:
-            # Freeze/decay integral and reset derivative on lost/unreliable lane.
+            # Freeze the integral and reset derivative on an unreliable lane.
             self._prev_error = None
             self._filtered_derivative = 0.0
             if lane.confidence <= 0.0:

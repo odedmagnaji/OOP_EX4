@@ -130,6 +130,79 @@ class TestPIDLaneController:
             assert 0.0 <= cmd.wheel <= 100.0
             assert 0.0 <= cmd.speed <= 100.0
 
+    def test_non_increasing_timestamps_do_not_move_time_reference_backwards(self) -> None:
+        ctrl = PIDLaneController(
+            kp=0.0,
+            ki=0.0,
+            kd=1e-5,
+            derivative_alpha=1.0,
+            min_dt_sec=0.01,
+            default_dt_sec=0.01,
+        )
+        ctrl.compute_command(_make_lane(), frame_index=0, timestamp_sec=1.0)
+        ctrl.compute_command(
+            _make_lane(lateral_offset=0.1), frame_index=1, timestamp_sec=1.0
+        )
+        ctrl.compute_command(
+            _make_lane(lateral_offset=0.1), frame_index=2, timestamp_sec=0.5
+        )
+
+        after_time_recovers = ctrl.compute_command(
+            _make_lane(lateral_offset=0.2), frame_index=3, timestamp_sec=1.1
+        )
+        assert after_time_recovers.wheel == pytest.approx(50.00001, abs=1e-9)
+
+    def test_integral_windup_is_clamped_and_can_unwind(self) -> None:
+        ctrl = PIDLaneController(
+            kp=0.0,
+            ki=10.0,
+            kd=0.0,
+            heading_weight=0.0,
+            integral_limit=0.2,
+            default_dt_sec=0.1,
+            min_dt_sec=0.1,
+        )
+        for frame_index in range(10):
+            command = ctrl.compute_command(
+                _make_lane(lateral_offset=1.0),
+                frame_index=frame_index,
+                timestamp_sec=frame_index * 0.1,
+            )
+
+        assert command.wheel == pytest.approx(52.0)
+        unwound = ctrl.compute_command(
+            _make_lane(lateral_offset=-1.0), frame_index=10, timestamp_sec=1.0
+        )
+        assert unwound.wheel == pytest.approx(51.0)
+
+    def test_low_confidence_recovery_resets_derivative_without_losing_integral(self) -> None:
+        ctrl = PIDLaneController(
+            kp=1.0,
+            ki=1.0,
+            kd=1.0,
+            derivative_alpha=1.0,
+            default_dt_sec=0.1,
+            min_dt_sec=0.1,
+            min_confidence=0.3,
+        )
+        ctrl.compute_command(
+            _make_lane(lateral_offset=0.0), frame_index=0, timestamp_sec=0.0
+        )
+        ctrl.compute_command(
+            _make_lane(lateral_offset=0.2), frame_index=1, timestamp_sec=0.1
+        )
+        low_confidence = ctrl.compute_command(
+            _make_lane(lateral_offset=0.3, confidence=0.1),
+            frame_index=2,
+            timestamp_sec=0.2,
+        )
+        recovered = ctrl.compute_command(
+            _make_lane(lateral_offset=0.4), frame_index=3, timestamp_sec=0.3
+        )
+
+        assert low_confidence.wheel == pytest.approx(50.0)
+        assert recovered.wheel == pytest.approx(50.46)
+
 
 class TestPurePursuitController:
     def test_is_driving_controller_and_straight_driving(self) -> None:
@@ -184,6 +257,29 @@ class TestPurePursuitController:
         ctrl.reset()
         after_reset = ctrl.compute_command(_make_lane(), frame_index=1, timestamp_sec=0.03)
         assert after_reset.wheel == pytest.approx(50.0)
+
+    def test_empty_centerline_stops_and_one_point_centerline_is_supported(self) -> None:
+        ctrl = PurePursuitController()
+        missing_path = ctrl.compute_command(
+            _make_lane(empty_points=True, confidence=1.0),
+            frame_index=0,
+            timestamp_sec=0.0,
+        )
+        single_point = LaneGeometry(
+            centerline_points=np.array([[160.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 120.0], dtype=np.float64),
+            lateral_offset=0.0,
+            heading_error_rad=0.0,
+            confidence=1.0,
+        )
+        single_point_command = ctrl.compute_command(
+            single_point, frame_index=1, timestamp_sec=0.03
+        )
+
+        assert missing_path.wheel == pytest.approx(50.0)
+        assert missing_path.speed == pytest.approx(0.0)
+        assert 0.0 <= single_point_command.wheel <= 100.0
+        assert 0.0 <= single_point_command.speed <= 100.0
 
     def test_invalid_configs_and_inputs_raise(self) -> None:
         with pytest.raises(ConfigurationError):

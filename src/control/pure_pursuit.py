@@ -56,26 +56,26 @@ class PurePursuitController(DrivingController):
         low_confidence_speed: float = 15.0,
     ) -> None:
         """Initialize geometric lookahead and adaptive speed parameters."""
-        self._image_width = _validate_positive(image_width, "image_width")
-        self._image_height = _validate_positive(image_height, "image_height")
+        self._image_width: float = _validate_positive(image_width, "image_width")
+        self._image_height: float = _validate_positive(image_height, "image_height")
 
         ratio = _validate_positive(lookahead_ratio, "lookahead_ratio")
         if ratio > 1.0:
             raise ConfigurationError(
                 f"lookahead_ratio must be in (0.0, 1.0], got {lookahead_ratio}."
             )
-        self._lookahead_ratio = ratio
-        self._steering_gain = _validate_positive(steering_gain, "steering_gain")
+        self._lookahead_ratio: float = ratio
+        self._steering_gain: float = _validate_positive(steering_gain, "steering_gain")
 
-        self._min_speed = _validate_non_negative(min_speed, "min_speed")
-        self._max_speed = _validate_non_negative(max_speed, "max_speed")
+        self._min_speed: float = _validate_non_negative(min_speed, "min_speed")
+        self._max_speed: float = _validate_non_negative(max_speed, "max_speed")
         if self._max_speed > 100.0 or self._min_speed > self._max_speed:
             raise ConfigurationError(
                 f"Speed bounds must satisfy 0 <= min_speed ({self._min_speed}) <= "
                 f"max_speed ({self._max_speed}) <= 100."
             )
 
-        self._curvature_speed_gain = _validate_non_negative(
+        self._curvature_speed_gain: float = _validate_non_negative(
             curvature_speed_gain, "curvature_speed_gain"
         )
 
@@ -84,20 +84,17 @@ class PurePursuitController(DrivingController):
             raise ConfigurationError(
                 f"min_confidence must be in [0.0, 1.0], got {min_confidence}."
             )
-        self._min_confidence = conf
+        self._min_confidence: float = conf
 
         low_spd = _validate_non_negative(low_confidence_speed, "low_confidence_speed")
         if low_spd > 100.0:
             raise ConfigurationError(
                 f"low_confidence_speed must be <= 100.0, got {low_confidence_speed}."
             )
-        self._low_confidence_speed = low_spd
-
-        self._last_target: tuple[float, float] | None = None
+        self._low_confidence_speed: float = low_spd
 
     def reset(self) -> None:
-        """Clear any cached lookahead target state."""
-        self._last_target = None
+        """Reset controller state; this controller does not retain state."""
 
     def compute_command(
         self,
@@ -125,10 +122,10 @@ class PurePursuitController(DrivingController):
             )
 
         ts = float(timestamp_sec)
-        if lane.confidence < self._min_confidence or lane.centerline_points.shape[0] == 0:
-            self._last_target = None
-            if lane.confidence <= 0.0:
-                return ControlCommand.stop(frame_index=frame_index, timestamp_sec=ts)
+        if lane.centerline_points.shape[0] == 0 or lane.confidence <= 0.0:
+            return ControlCommand.stop(frame_index=frame_index, timestamp_sec=ts)
+
+        if lane.confidence < self._min_confidence:
             safety_speed = min(self._low_confidence_speed, self._min_speed)
             return ControlCommand.clamped(
                 wheel=50.0,
@@ -138,7 +135,6 @@ class PurePursuitController(DrivingController):
             )
 
         target_x, target_y = self._select_lookahead_point(lane.centerline_points)
-        self._last_target = (target_x, target_y)
 
         x_ego = self._image_width / 2.0
         y_ego = max(1.0, self._image_height - 1.0)
