@@ -1,0 +1,198 @@
+"""Unit and edge-case tests for src/control (PIDLaneController, PurePursuitController)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from src.control import PIDLaneController, PurePursuitController
+from src.core import (
+    ConfigurationError,
+    DrivingController,
+    InvalidControlCommandError,
+    LaneDetectionError,
+    LaneGeometry,
+)
+
+
+def _make_lane(
+    *,
+    lateral_offset: float = 0.0,
+    heading_error_rad: float = 0.0,
+    curvature_rad_inv: float = 0.0,
+    confidence: float = 1.0,
+    center_x_shift_px: float = 0.0,
+    image_width: float = 240.0,
+    image_height: float = 240.0,
+    empty_points: bool = False,
+) -> LaneGeometry:
+    if empty_points:
+        pts = np.empty((0, 2), dtype=np.float64)
+    else:
+        ys = np.linspace(image_height - 1.0, 20.0, 25, dtype=np.float64)
+        xs = np.full_like(ys, image_width / 2.0 + center_x_shift_px)
+        pts = np.column_stack((xs, ys))
+    return LaneGeometry(
+        centerline_points=pts,
+        poly_coeffs=np.array([0.0, 0.0, image_width / 2.0 + center_x_shift_px]),
+        lateral_offset=lateral_offset,
+        heading_error_rad=heading_error_rad,
+        confidence=confidence,
+        curvature_rad_inv=curvature_rad_inv,
+    )
+
+
+class TestPIDLaneController:
+    def test_is_driving_controller_and_straight_driving(self) -> None:
+        ctrl = PIDLaneController(max_speed=80.0, min_speed=20.0)
+        assert isinstance(ctrl, DrivingController)
+
+        cmd = ctrl.compute_command(_make_lane(), frame_index=0, timestamp_sec=0.0)
+        assert cmd.wheel == pytest.approx(50.0)
+        assert cmd.speed == pytest.approx(80.0)
+
+    def test_right_and_left_turn_symmetry(self) -> None:
+        ctrl_right = PIDLaneController(kp=30.0, ki=2.0, kd=5.0)
+        ctrl_left = PIDLaneController(kp=30.0, ki=2.0, kd=5.0)
+
+        cmd_r = ctrl_right.compute_command(
+            _make_lane(lateral_offset=0.25, heading_error_rad=0.15),
+            frame_index=1,
+            timestamp_sec=0.033,
+        )
+        cmd_l = ctrl_left.compute_command(
+            _make_lane(lateral_offset=-0.25, heading_error_rad=-0.15),
+            frame_index=1,
+            timestamp_sec=0.033,
+        )
+
+        assert cmd_r.wheel > 50.0
+        assert cmd_l.wheel < 50.0
+        assert (cmd_r.wheel - 50.0) == pytest.approx(50.0 - cmd_l.wheel)
+        assert cmd_r.speed == pytest.approx(cmd_l.speed)
+
+    def test_adaptive_speed_slows_in_sharp_curve_without_reverse(self) -> None:
+        ctrl = PIDLaneController(min_speed=25.0, max_speed=90.0)
+        straight = ctrl.compute_command(_make_lane(), frame_index=0, timestamp_sec=0.0)
+        ctrl.reset()
+        sharp_curve = ctrl.compute_command(
+            _make_lane(lateral_offset=0.6, heading_error_rad=0.4, curvature_rad_inv=0.02),
+            frame_index=0,
+            timestamp_sec=0.0,
+        )
+        assert 25.0 <= sharp_curve.speed < straight.speed <= 90.0
+
+    def test_reset_clears_integral_and_derivative_memory(self) -> None:
+        ctrl = PIDLaneController(kp=20.0, ki=10.0, kd=5.0)
+        lane = _make_lane(lateral_offset=0.3, heading_error_rad=0.1)
+
+        first = ctrl.compute_command(lane, frame_index=0, timestamp_sec=0.0)
+        for idx in range(1, 10):
+            ctrl.compute_command(lane, frame_index=idx, timestamp_sec=idx * 0.05)
+
+        ctrl.reset()
+        after_reset = ctrl.compute_command(lane, frame_index=0, timestamp_sec=0.0)
+        assert after_reset.wheel == pytest.approx(first.wheel)
+        assert after_reset.speed == pytest.approx(first.speed)
+
+    def test_lost_lane_and_low_confidence_safety(self) -> None:
+        ctrl = PIDLaneController(min_confidence=0.3, low_confidence_speed=12.0, min_speed=20.0)
+        lost = ctrl.compute_command(
+            _make_lane(confidence=0.0, lateral_offset=0.8),
+            frame_index=2,
+            timestamp_sec=0.1,
+        )
+        assert lost.wheel == pytest.approx(50.0)
+        assert lost.speed == pytest.approx(0.0)
+
+        low_conf = ctrl.compute_command(
+            _make_lane(confidence=0.15, lateral_offset=0.5),
+            frame_index=3,
+            timestamp_sec=0.15,
+        )
+        assert low_conf.wheel == pytest.approx(50.0)
+        assert low_conf.speed == pytest.approx(12.0)
+
+    def test_extreme_errors_and_tiny_dt_stay_within_bounds(self) -> None:
+        ctrl = PIDLaneController(kp=200.0, ki=50.0, kd=100.0, integral_limit=5.0)
+        cmd1 = ctrl.compute_command(
+            _make_lane(lateral_offset=1.0, heading_error_rad=1.5),
+            frame_index=0,
+            timestamp_sec=1.0,
+        )
+        # Duplicate / tiny dt timestamp must not divide by zero or exceed [0, 100]
+        cmd2 = ctrl.compute_command(
+            _make_lane(lateral_offset=-1.0, heading_error_rad=-1.5),
+            frame_index=1,
+            timestamp_sec=1.0 + 1e-9,
+        )
+        for cmd in (cmd1, cmd2):
+            assert 0.0 <= cmd.wheel <= 100.0
+            assert 0.0 <= cmd.speed <= 100.0
+
+
+class TestPurePursuitController:
+    def test_is_driving_controller_and_straight_driving(self) -> None:
+        ctrl = PurePursuitController(
+            image_width=240.0, image_height=240.0, max_speed=85.0, min_speed=20.0
+        )
+        assert isinstance(ctrl, DrivingController)
+
+        cmd = ctrl.compute_command(_make_lane(), frame_index=0, timestamp_sec=0.0)
+        assert cmd.wheel == pytest.approx(50.0)
+        assert cmd.speed == pytest.approx(85.0)
+
+    def test_right_and_left_turn_symmetry(self) -> None:
+        ctrl = PurePursuitController(image_width=240.0, image_height=240.0)
+        cmd_r = ctrl.compute_command(
+            _make_lane(center_x_shift_px=35.0), frame_index=1, timestamp_sec=0.03
+        )
+        cmd_l = ctrl.compute_command(
+            _make_lane(center_x_shift_px=-35.0), frame_index=2, timestamp_sec=0.06
+        )
+
+        assert cmd_r.wheel > 50.0
+        assert cmd_l.wheel < 50.0
+        assert (cmd_r.wheel - 50.0) == pytest.approx(50.0 - cmd_l.wheel)
+        assert cmd_r.speed == pytest.approx(cmd_l.speed)
+
+    def test_adaptive_speed_slows_on_large_lateral_target_and_clamps(self) -> None:
+        ctrl = PurePursuitController(
+            image_width=240.0,
+            image_height=240.0,
+            steering_gain=120.0,
+            min_speed=20.0,
+            max_speed=90.0,
+        )
+        straight = ctrl.compute_command(_make_lane(), frame_index=0, timestamp_sec=0.0)
+        sharp = ctrl.compute_command(
+            _make_lane(center_x_shift_px=200.0), frame_index=1, timestamp_sec=0.03
+        )
+        assert 20.0 <= sharp.speed < straight.speed <= 90.0
+        assert 0.0 <= sharp.wheel <= 100.0
+
+    def test_lost_lane_empty_centerline_and_reset(self) -> None:
+        ctrl = PurePursuitController()
+        lost = ctrl.compute_command(
+            _make_lane(confidence=0.0, empty_points=True),
+            frame_index=0,
+            timestamp_sec=0.0,
+        )
+        assert lost.wheel == pytest.approx(50.0)
+        assert lost.speed == pytest.approx(0.0)
+
+        ctrl.reset()
+        after_reset = ctrl.compute_command(_make_lane(), frame_index=1, timestamp_sec=0.03)
+        assert after_reset.wheel == pytest.approx(50.0)
+
+    def test_invalid_configs_and_inputs_raise(self) -> None:
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(min_speed=80.0, max_speed=40.0)
+        with pytest.raises(ConfigurationError):
+            PurePursuitController(lookahead_ratio=1.5)
+
+        pid = PIDLaneController()
+        with pytest.raises(LaneDetectionError):
+            pid.compute_command("not_a_lane", 0, 0.0)  # type: ignore[arg-type]
+        with pytest.raises(InvalidControlCommandError):
+            pid.compute_command(_make_lane(), -1, 0.0)
