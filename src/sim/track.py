@@ -1,0 +1,298 @@
+"""Closed racing-mat track geometry, lateral error queries, and texture rendering."""
+
+from __future__ import annotations
+
+import math
+
+import cv2
+import numpy as np
+
+from src.core.exceptions import ConfigurationError, SimulationBoundsError
+from src.core.models import VehicleState
+
+
+def _catmull_rom_closed(waypoints: np.ndarray, samples_per_segment: int = 40) -> np.ndarray:
+    """Sample a smooth closed Catmull-Rom spline through ``(K, 2)`` waypoints."""
+    num_pts = waypoints.shape[0]
+    sampled: list[np.ndarray] = []
+    t = np.linspace(0.0, 1.0, samples_per_segment, endpoint=False, dtype=np.float64)[:, None]
+    t2 = t * t
+    t3 = t2 * t
+
+    for idx in range(num_pts):
+        p0 = waypoints[(idx - 1) % num_pts]
+        p1 = waypoints[idx]
+        p2 = waypoints[(idx + 1) % num_pts]
+        p3 = waypoints[(idx + 2) % num_pts]
+
+        seg = 0.5 * (
+            (2.0 * p1)
+            + (-p0 + p2) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+        )
+        sampled.append(seg)
+    return np.vstack(sampled)
+
+
+class RaceTrackMap:
+    """Closed indoor racing mat with straights, hairpins, curbs, and start/finish line.
+
+    Provides vectorized geometric queries (``signed_lateral_offset``,
+    ``is_on_track``, ``lap_progress``) and pre-renders a high-resolution BGR
+    top-down texture for fast ``cv2.warpPerspective`` FPV camera projection.
+    """
+
+    def __init__(
+        self,
+        *,
+        track_half_width_m: float = 0.30,
+        pixels_per_meter: int = 200,
+        mat_padding_m: float = 0.90,
+    ) -> None:
+        """Build the closed track centerline and pre-render the mat texture."""
+        if (
+            isinstance(track_half_width_m, bool)
+            or not isinstance(track_half_width_m, (int, float))
+            or not math.isfinite(track_half_width_m)
+            or track_half_width_m <= 0.05
+        ):
+            raise ConfigurationError(
+                f"track_half_width_m must be > 0.05, got {track_half_width_m}."
+            )
+        if (
+            isinstance(pixels_per_meter, bool)
+            or not isinstance(pixels_per_meter, int)
+            or pixels_per_meter < 50
+        ):
+            raise ConfigurationError(
+                f"pixels_per_meter must be an integer >= 50, got {pixels_per_meter}."
+            )
+        if (
+            isinstance(mat_padding_m, bool)
+            or not isinstance(mat_padding_m, (int, float))
+            or not math.isfinite(mat_padding_m)
+            or mat_padding_m < 0.2
+        ):
+            raise ConfigurationError(
+                f"mat_padding_m must be >= 0.2, got {mat_padding_m}."
+            )
+
+        self._half_width_m = float(track_half_width_m)
+        self._ppm = pixels_per_meter
+
+        # Closed loop (CCW) with long bottom straight, right hairpin, top chicane, left hairpin
+        waypoints = np.array(
+            [
+                [1.40, 0.95],
+                [2.60, 0.95],
+                [3.90, 0.95],
+                [4.65, 1.35],
+                [4.80, 2.00],
+                [4.50, 2.65],
+                [3.70, 2.90],
+                [2.90, 2.55],
+                [2.20, 2.25],
+                [1.50, 2.65],
+                [0.95, 2.50],
+                [0.75, 1.75],
+                [0.95, 1.15],
+            ],
+            dtype=np.float64,
+        )
+        raw_loop = _catmull_rom_closed(waypoints, samples_per_segment=45)
+
+        # Shift so minimum coordinate has mat_padding_m margin
+        min_xy = np.min(raw_loop, axis=0) - mat_padding_m
+        self._centerline = raw_loop - min_xy
+        max_xy = np.max(self._centerline, axis=0) + mat_padding_m
+
+        self._world_width_m = float(max_xy[0])
+        self._world_height_m = float(max_xy[1])
+
+        # Precompute tangents, right normals, and cumulative arc length
+        next_pts = np.roll(self._centerline, -1, axis=0)
+        diffs = next_pts - self._centerline
+        seg_lengths = np.hypot(diffs[:, 0], diffs[:, 1])
+        self._total_length_m = float(np.sum(seg_lengths))
+        self._cum_arc_m = np.concatenate(
+            (np.array([0.0], dtype=np.float64), np.cumsum(seg_lengths[:-1]))
+        )
+        safe_lens = np.maximum(seg_lengths, 1e-9)[:, None]
+        self._tangents = diffs / safe_lens
+        # For CCW loop, outward right normal is (tangent_y, -tangent_x)
+        self._right_normals = np.column_stack(
+            (self._tangents[:, 1], -self._tangents[:, 0])
+        )
+
+        self._texture = self._render_texture()
+
+    @property
+    def track_half_width_m(self) -> float:
+        """Half-width of the drivable asphalt lane in meters."""
+        return self._half_width_m
+
+    @property
+    def total_length_m(self) -> float:
+        """Total closed-loop centerline length in meters."""
+        return self._total_length_m
+
+    @property
+    def pixels_per_meter(self) -> int:
+        """Top-down texture resolution in pixels per meter."""
+        return self._ppm
+
+    @property
+    def texture(self) -> np.ndarray:
+        """Top-down BGR ``uint8`` texture of the racing mat (read-only view)."""
+        return self._texture
+
+    def world_to_texture(self, points_m: np.ndarray) -> np.ndarray:
+        """Convert ``(N, 2)`` world ``(x, y)`` meters to texture pixel ``(tx, ty)``."""
+        pts = np.asarray(points_m, dtype=np.float64)
+        tx = pts[:, 0] * float(self._ppm)
+        ty = float(self._texture.shape[0]) - pts[:, 1] * float(self._ppm)
+        return np.column_stack((tx, ty))
+
+    def start_pose(self) -> VehicleState:
+        """Return the initial ``VehicleState`` aligned with the start/finish line."""
+        x0, y0 = float(self._centerline[0, 0]), float(self._centerline[0, 1])
+        tx, ty = float(self._tangents[0, 0]), float(self._tangents[0, 1])
+        yaw = math.atan2(ty, tx)
+        return VehicleState(
+            x=x0,
+            y=y0,
+            heading_rad=yaw,
+            velocity_mps=0.0,
+            steering_angle_rad=0.0,
+            timestamp_sec=0.0,
+            laps_completed=0,
+            off_track_frames=0,
+            is_on_track=True,
+        )
+
+    def _nearest_index(self, x: float, y: float) -> int:
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise SimulationBoundsError(f"Position (x, y) must be finite, got {(x, y)}.")
+        dx = self._centerline[:, 0] - x
+        dy = self._centerline[:, 1] - y
+        return int(np.argmin(dx * dx + dy * dy))
+
+    def signed_lateral_offset(self, x: float, y: float) -> float:
+        """Return signed lateral distance in meters (positive = right of centerline)."""
+        idx = self._nearest_index(x, y)
+        vx = x - float(self._centerline[idx, 0])
+        vy = y - float(self._centerline[idx, 1])
+        nx, ny = float(self._right_normals[idx, 0]), float(self._right_normals[idx, 1])
+        return vx * nx + vy * ny
+
+    def is_on_track(self, x: float, y: float) -> bool:
+        """Return True if ``(x, y)`` lies within ``track_half_width_m`` of centerline."""
+        return abs(self.signed_lateral_offset(x, y)) <= self._half_width_m
+
+    def lap_progress(self, x: float, y: float) -> float:
+        """Return normalized progress along the closed track in ``[0.0, 1.0)``."""
+        idx = self._nearest_index(x, y)
+        return float(self._cum_arc_m[idx] / self._total_length_m)
+
+    def _render_texture(self) -> np.ndarray:
+        """Render dark asphalt, red-white curbs, dashed centerline, and start line."""
+        tex_w = int(math.ceil(self._world_width_m * self._ppm))
+        tex_h = int(math.ceil(self._world_height_m * self._ppm))
+        # Mat background: dark studio/floor green-gray
+        tex = np.full((tex_h, tex_w, 3), (36, 44, 38), dtype=np.uint8)
+
+        center_px = self.world_to_texture(self._centerline)
+        left_edge_m = self._centerline - self._right_normals * self._half_width_m
+        right_edge_m = self._centerline + self._right_normals * self._half_width_m
+        left_px = self.world_to_texture(left_edge_m)
+        right_px = self.world_to_texture(right_edge_m)
+
+        # 1. Asphalt road surface
+        road_thickness = max(4, int(round(2.0 * self._half_width_m * self._ppm)))
+        cv2.polylines(
+            tex,
+            [np.round(center_px).astype(np.int32).reshape(-1, 1, 2)],
+            isClosed=True,
+            color=(45, 45, 48),
+            thickness=road_thickness,
+            lineType=cv2.LINE_AA,
+        )
+
+        # 2. Red-white curbs along outer boundaries + crisp inner white boundary line
+        curb_thickness = max(3, int(round(0.035 * self._ppm)))
+        num_pts = self._centerline.shape[0]
+        curb_block = 5
+        for start in range(0, num_pts, curb_block):
+            end = min(num_pts, start + curb_block + 1)
+            is_white = (start // curb_block) % 2 == 0
+            curb_color = (245, 245, 245) if is_white else (35, 35, 210)
+            for edge_px in (left_px, right_px):
+                seg = np.round(edge_px[start:end]).astype(np.int32).reshape(-1, 1, 2)
+                if seg.shape[0] >= 2:
+                    cv2.polylines(
+                        tex,
+                        [seg],
+                        isClosed=False,
+                        color=curb_color,
+                        thickness=curb_thickness,
+                        lineType=cv2.LINE_AA,
+                    )
+
+        # Thin solid white edge inside curbs for clean continuous BEV edge detection
+        edge_line_thickness = max(2, int(round(0.015 * self._ppm)))
+        inner_left = self.world_to_texture(
+            self._centerline - self._right_normals * (self._half_width_m - 0.025)
+        )
+        inner_right = self.world_to_texture(
+            self._centerline + self._right_normals * (self._half_width_m - 0.025)
+        )
+        for edge_px in (inner_left, inner_right):
+            cv2.polylines(
+                tex,
+                [np.round(edge_px).astype(np.int32).reshape(-1, 1, 2)],
+                isClosed=True,
+                color=(240, 240, 240),
+                thickness=edge_line_thickness,
+                lineType=cv2.LINE_AA,
+            )
+
+        # 3. White/silver dashed centerline (visually crisp on dark asphalt)
+        dash_thickness = max(2, int(round(0.02 * self._ppm)))
+        dash_len = 6
+        for start in range(0, num_pts, dash_len * 2):
+            end = min(num_pts, start + dash_len)
+            seg = np.round(center_px[start:end]).astype(np.int32).reshape(-1, 1, 2)
+            if seg.shape[0] >= 2:
+                cv2.polylines(
+                    tex,
+                    [seg],
+                    isClosed=False,
+                    color=(172, 172, 172),
+                    thickness=dash_thickness,
+                    lineType=cv2.LINE_AA,
+                )
+
+        # 4. Checkered start/finish line across track at index 0
+        p_center = self._centerline[0]
+        n_vec = self._right_normals[0]
+        t_vec = self._tangents[0]
+        num_checks = 8
+        check_step = (2.0 * self._half_width_m * 0.85) / num_checks
+        for row in range(2):
+            for col in range(num_checks):
+                if (row + col) % 2 == 0:
+                    lat = -self._half_width_m * 0.85 + (col + 0.5) * check_step
+                    lon = (row - 0.5) * check_step
+                    world_pt = p_center + lat * n_vec + lon * t_vec
+                    px_pt = self.world_to_texture(world_pt[None, :])[0]
+                    r_px = max(2, int(round(0.45 * check_step * self._ppm)))
+                    cv2.circle(
+                        tex,
+                        (int(round(px_pt[0])), int(round(px_pt[1]))),
+                        r_px,
+                        (210, 210, 210),
+                        thickness=-1,
+                    )
+
+        return tex
