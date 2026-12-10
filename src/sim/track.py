@@ -78,8 +78,8 @@ class RaceTrackMap:
                 f"mat_padding_m must be >= 0.2, got {mat_padding_m}."
             )
 
-        self._half_width_m = float(track_half_width_m)
-        self._ppm = pixels_per_meter
+        self._half_width_m: float = float(track_half_width_m)
+        self._ppm: int = pixels_per_meter
 
         # Closed loop (CCW) with long bottom straight, right hairpin, top chicane, left hairpin
         waypoints = np.array(
@@ -100,34 +100,51 @@ class RaceTrackMap:
             ],
             dtype=np.float64,
         )
+        # Keep the tightest hairpin radius larger than the drivable half-width.
+        waypoints *= 1.3
         raw_loop = _catmull_rom_closed(waypoints, samples_per_segment=45)
 
         # Shift so minimum coordinate has mat_padding_m margin
         min_xy = np.min(raw_loop, axis=0) - mat_padding_m
-        self._centerline = raw_loop - min_xy
+        self._centerline: np.ndarray = raw_loop - min_xy
         max_xy = np.max(self._centerline, axis=0) + mat_padding_m
 
-        self._world_width_m = float(max_xy[0])
-        self._world_height_m = float(max_xy[1])
-        self._tex_w = int(math.ceil(self._world_width_m * self._ppm))
-        self._tex_h = int(math.ceil(self._world_height_m * self._ppm))
+        self._world_width_m: float = float(max_xy[0])
+        self._world_height_m: float = float(max_xy[1])
+        self._tex_w: int = int(math.ceil(self._world_width_m * self._ppm))
+        self._tex_h: int = int(math.ceil(self._world_height_m * self._ppm))
 
         # Precompute tangents, right normals, and cumulative arc length
         next_pts = np.roll(self._centerline, -1, axis=0)
         diffs = next_pts - self._centerline
         seg_lengths = np.hypot(diffs[:, 0], diffs[:, 1])
-        self._total_length_m = float(np.sum(seg_lengths))
-        self._cum_arc_m = np.concatenate(
+        next_diffs = np.roll(diffs, -1, axis=0)
+        turn_cross = diffs[:, 0] * next_diffs[:, 1] - diffs[:, 1] * next_diffs[:, 0]
+        turn_dot = np.einsum("ij,ij->i", diffs, next_diffs)
+        curvature = np.abs(np.arctan2(turn_cross, turn_dot)) / np.maximum(
+            seg_lengths, 1e-12
+        )
+        max_curvature = float(np.max(curvature))
+        if max_curvature > 0.0 and self._half_width_m >= 1.0 / max_curvature:
+            raise ConfigurationError(
+                "track_half_width_m must be smaller than the minimum centerline "
+                f"turn radius ({1.0 / max_curvature:.3f} m)."
+            )
+        self._total_length_m: float = float(np.sum(seg_lengths))
+        self._cum_arc_m: np.ndarray = np.concatenate(
             (np.array([0.0], dtype=np.float64), np.cumsum(seg_lengths[:-1]))
         )
         safe_lens = np.maximum(seg_lengths, 1e-9)[:, None]
-        self._tangents = diffs / safe_lens
+        self._tangents: np.ndarray = diffs / safe_lens
         # For CCW loop, outward right normal is (tangent_y, -tangent_x)
-        self._right_normals = np.column_stack(
+        self._right_normals: np.ndarray = np.column_stack(
             (self._tangents[:, 1], -self._tangents[:, 0])
         )
 
-        self._texture = self._render_texture()
+        texture = self._render_texture()
+        self._texture: np.ndarray = np.frombuffer(
+            texture.tobytes(), dtype=np.uint8
+        ).reshape(texture.shape)
 
     @property
     def track_half_width_m(self) -> float:
@@ -151,6 +168,16 @@ class RaceTrackMap:
 
     def world_to_texture(self, points_m: np.ndarray) -> np.ndarray:
         """Convert ``(N, 2)`` world ``(x, y)`` meters to texture pixel ``(tx, ty)``."""
+        if (
+            not isinstance(points_m, np.ndarray)
+            or points_m.ndim != 2
+            or points_m.shape[1] != 2
+            or not np.issubdtype(points_m.dtype, np.number)
+            or not np.all(np.isfinite(points_m))
+        ):
+            raise SimulationBoundsError(
+                "points_m must be a finite numeric numpy.ndarray with shape (N, 2)."
+            )
         pts = np.asarray(points_m, dtype=np.float64)
         tx = pts[:, 0] * float(self._ppm)
         ty = float(self._tex_h) - pts[:, 1] * float(self._ppm)
@@ -174,7 +201,13 @@ class RaceTrackMap:
         )
 
     def _nearest_index(self, x: float, y: float) -> int:
-        if not (math.isfinite(x) and math.isfinite(y)):
+        if (
+            isinstance(x, bool)
+            or isinstance(y, bool)
+            or not isinstance(x, (int, float))
+            or not isinstance(y, (int, float))
+            or not (math.isfinite(x) and math.isfinite(y))
+        ):
             raise SimulationBoundsError(f"Position (x, y) must be finite, got {(x, y)}.")
         dx = self._centerline[:, 0] - x
         dy = self._centerline[:, 1] - y
@@ -190,7 +223,7 @@ class RaceTrackMap:
 
     def is_on_track(self, x: float, y: float) -> bool:
         """Return True if ``(x, y)`` lies within ``track_half_width_m`` of centerline."""
-        return abs(self.signed_lateral_offset(x, y)) <= self._half_width_m
+        return bool(abs(self.signed_lateral_offset(x, y)) <= self._half_width_m)
 
     def lap_progress(self, x: float, y: float) -> float:
         """Return normalized progress along the closed track in ``[0.0, 1.0)``."""

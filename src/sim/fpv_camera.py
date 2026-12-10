@@ -34,7 +34,8 @@ class FPVCameraRenderer:
         if not isinstance(track, RaceTrackMap):
             raise ConfigurationError("track must be an instance of RaceTrackMap.")
         if (
-            len(frame_size) != 2
+            not isinstance(frame_size, tuple)
+            or len(frame_size) != 2
             or isinstance(frame_size[0], bool)
             or isinstance(frame_size[1], bool)
             or not isinstance(frame_size[0], int)
@@ -45,27 +46,51 @@ class FPVCameraRenderer:
             raise ConfigurationError(
                 f"frame_size must be a positive (width, height) tuple, got {frame_size}."
             )
-        if not (math.isfinite(near_dist_m) and math.isfinite(far_dist_m)):
+        if (
+            isinstance(near_dist_m, bool)
+            or isinstance(far_dist_m, bool)
+            or not isinstance(near_dist_m, (int, float))
+            or not isinstance(far_dist_m, (int, float))
+            or not (math.isfinite(near_dist_m) and math.isfinite(far_dist_m))
+        ):
             raise ConfigurationError("near_dist_m and far_dist_m must be finite.")
         if near_dist_m <= 0.0 or far_dist_m <= near_dist_m:
             raise ConfigurationError(
                 f"Must satisfy 0 < near_dist_m ({near_dist_m}) < far_dist_m ({far_dist_m})."
             )
-        if not math.isfinite(half_fov_width_m) or half_fov_width_m <= 0.0:
+        if (
+            isinstance(half_fov_width_m, bool)
+            or not isinstance(half_fov_width_m, (int, float))
+            or not math.isfinite(half_fov_width_m)
+            or half_fov_width_m <= 0.0
+        ):
             raise ConfigurationError(
                 f"half_fov_width_m must be > 0, got {half_fov_width_m}."
             )
+        if (
+            not isinstance(sky_color_bgr, tuple)
+            or len(sky_color_bgr) != 3
+            or any(
+                isinstance(channel, bool)
+                or not isinstance(channel, int)
+                or not 0 <= channel <= 255
+                for channel in sky_color_bgr
+            )
+        ):
+            raise ConfigurationError(
+                f"sky_color_bgr must be a 3-tuple of ints in [0, 255], got {sky_color_bgr}."
+            )
 
-        self._track = track
-        self._frame_size = frame_size
-        self._near_dist_m = float(near_dist_m)
-        self._far_dist_m = float(far_dist_m)
-        self._half_fov_width_m = float(half_fov_width_m)
-        self._sky_color_bgr = sky_color_bgr
+        self._track: RaceTrackMap = track
+        self._frame_size: tuple[int, int] = frame_size
+        self._near_dist_m: float = float(near_dist_m)
+        self._far_dist_m: float = float(far_dist_m)
+        self._half_fov_width_m: float = float(half_fov_width_m)
+        self._sky_color_bgr: tuple[int, int, int] = sky_color_bgr
 
         fw, fh = float(frame_size[0]), float(frame_size[1])
         # Matches PerspectiveTransformer.from_normalized default src_norm trapezoid
-        self._fpv_quad = np.array(
+        self._fpv_quad: np.ndarray = np.array(
             [
                 [0.10 * fw, 0.95 * fh],
                 [0.90 * fw, 0.95 * fh],
@@ -74,12 +99,17 @@ class FPVCameraRenderer:
             ],
             dtype=np.float32,
         )
-        self._horizon_y = int(round(0.52 * fh))
+        self._horizon_y: int = int(round(0.52 * fh))
 
     @property
     def frame_size(self) -> tuple[int, int]:
         """Output FPV frame dimensions ``(width, height)``."""
         return self._frame_size
+
+    @property
+    def track(self) -> RaceTrackMap:
+        """Return the track rendered by this camera."""
+        return self._track
 
     def render_frame(
         self,
@@ -92,7 +122,15 @@ class FPVCameraRenderer:
         source_id: str = "fpv_sim",
     ) -> FramePacket:
         """Render the track from ``(x, y, yaw_rad)`` into a validated ``FramePacket``."""
-        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw_rad)):
+        if (
+            isinstance(x, bool)
+            or isinstance(y, bool)
+            or isinstance(yaw_rad, bool)
+            or not isinstance(x, (int, float))
+            or not isinstance(y, (int, float))
+            or not isinstance(yaw_rad, (int, float))
+            or not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw_rad))
+        ):
             raise SimulationBoundsError(
                 f"Camera pose (x, y, yaw_rad) must be finite, got {(x, y, yaw_rad)}."
             )

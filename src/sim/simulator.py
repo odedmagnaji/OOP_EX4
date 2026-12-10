@@ -58,17 +58,19 @@ class FPVSimulator(FrameSource, VehicleActuator):
         ):
             raise ConfigurationError(f"max_sim_sec must be > 0, got {max_sim_sec}.")
 
-        self._track = track if track is not None else RaceTrackMap()
+        self._track: RaceTrackMap = track if track is not None else RaceTrackMap()
         if not isinstance(self._track, RaceTrackMap):
             raise ConfigurationError("track must be an instance of RaceTrackMap.")
 
-        self._camera = (
+        self._camera: FPVCameraRenderer = (
             camera if camera is not None else FPVCameraRenderer(self._track)
         )
         if not isinstance(self._camera, FPVCameraRenderer):
             raise ConfigurationError("camera must be an instance of FPVCameraRenderer.")
+        if self._camera.track is not self._track:
+            raise ConfigurationError("camera and simulator must use the same track.")
 
-        self._kinematics = (
+        self._kinematics: BicycleKinematicsModel = (
             kinematics if kinematics is not None else BicycleKinematicsModel()
         )
         if not isinstance(self._kinematics, BicycleKinematicsModel):
@@ -76,17 +78,17 @@ class FPVSimulator(FrameSource, VehicleActuator):
                 "kinematics must be an instance of BicycleKinematicsModel."
             )
 
-        self._fps = float(fps)
-        self._dt_sec = 1.0 / self._fps
-        self._max_frames = max(1, int(round(max_sim_sec * self._fps)))
-        self._closed = False
+        self._fps: float = float(fps)
+        self._dt_sec: float = 1.0 / self._fps
+        self._max_frames: int = max(1, int(round(max_sim_sec * self._fps)))
+        self._closed: bool = False
 
         self._state: VehicleState = self._track.start_pose()
-        self._current_command: ControlCommand = ControlCommand.stop()
         self._frame_index: int = 0
         self._prev_progress: float = self._track.lap_progress(
             self._state.x, self._state.y
         )
+        self._lap_progress: float = 0.0
         self._lap_start_sec: float = 0.0
         self._lap_times: list[float] = []
 
@@ -136,18 +138,24 @@ class FPVSimulator(FrameSource, VehicleActuator):
                 f"command must be a ControlCommand, got {type(command).__name__}."
             )
 
-        self._current_command = command
         next_state = self._kinematics.step(self._state, command, self._dt_sec)
         on_track = self._track.is_on_track(next_state.x, next_state.y)
         off_track_frames = next_state.off_track_frames + (0 if on_track else 1)
 
         progress = self._track.lap_progress(next_state.x, next_state.y)
         laps_completed = next_state.laps_completed
-        # Detect forward crossing of start/finish line (progress wraps 0.9+ -> 0.1-)
-        if self._prev_progress > 0.85 and progress < 0.15:
+        progress_delta = progress - self._prev_progress
+        if progress_delta < -0.5:
+            progress_delta += 1.0
+        elif progress_delta > 0.5:
+            progress_delta -= 1.0
+        self._lap_progress += progress_delta
+
+        if self._lap_progress >= 1.0:
             laps_completed += 1
             self._lap_times.append(next_state.timestamp_sec - self._lap_start_sec)
             self._lap_start_sec = next_state.timestamp_sec
+            self._lap_progress -= 1.0
         self._prev_progress = progress
 
         self._state = VehicleState(
@@ -165,18 +173,25 @@ class FPVSimulator(FrameSource, VehicleActuator):
 
     def emergency_stop(self) -> None:
         """Immediately halt forward throttle and center steering."""
-        self._current_command = ControlCommand.stop(
-            frame_index=self._frame_index,
+        self._state = VehicleState(
+            x=self._state.x,
+            y=self._state.y,
+            heading_rad=self._state.heading_rad,
+            velocity_mps=0.0,
+            steering_angle_rad=0.0,
             timestamp_sec=self._state.timestamp_sec,
+            laps_completed=self._state.laps_completed,
+            off_track_frames=self._state.off_track_frames,
+            is_on_track=self._state.is_on_track,
         )
 
     def reset(self) -> None:
         """Reset vehicle state to the track start pose and clear lap counters."""
         self._closed = False
         self._state = self._track.start_pose()
-        self._current_command = ControlCommand.stop()
         self._frame_index = 0
         self._prev_progress = self._track.lap_progress(self._state.x, self._state.y)
+        self._lap_progress = 0.0
         self._lap_start_sec = 0.0
         self._lap_times = []
 
@@ -221,12 +236,12 @@ class AutonomousSimRunner:
         ):
             raise ConfigurationError(f"max_sim_sec must be > 0, got {max_sim_sec}.")
 
-        self._simulator = simulator
-        self._detector = detector
-        self._controller = controller
-        self._renderer = renderer
-        self._target_laps = target_laps
-        self._max_sim_sec = float(max_sim_sec)
+        self._simulator: FPVSimulator = simulator
+        self._detector: LaneDetector = detector
+        self._controller: DrivingController = controller
+        self._renderer: FrameRenderer | None = renderer
+        self._target_laps: int = target_laps
+        self._max_sim_sec: float = float(max_sim_sec)
 
     def run(self, *, preview_frame_index: int = 60) -> tuple[RaceMetrics, np.ndarray | None]:
         """Run the closed-loop autonomous simulation and return ``(RaceMetrics, preview)``."""

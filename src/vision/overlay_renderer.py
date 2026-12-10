@@ -137,7 +137,7 @@ class FPVOverlayRenderer(FrameRenderer):
                     (14, y_pos),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.55,
-                    (0, 255, 255) if idx < 2 else (235, 235, 235),
+                    (0, 255, 0) if idx < 2 else (235, 235, 235),
                     thickness=2 if idx < 2 else 1,
                     lineType=cv2.LINE_AA,
                 )
