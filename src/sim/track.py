@@ -109,6 +109,8 @@ class RaceTrackMap:
 
         self._world_width_m = float(max_xy[0])
         self._world_height_m = float(max_xy[1])
+        self._tex_w = int(math.ceil(self._world_width_m * self._ppm))
+        self._tex_h = int(math.ceil(self._world_height_m * self._ppm))
 
         # Precompute tangents, right normals, and cumulative arc length
         next_pts = np.roll(self._centerline, -1, axis=0)
@@ -151,7 +153,7 @@ class RaceTrackMap:
         """Convert ``(N, 2)`` world ``(x, y)`` meters to texture pixel ``(tx, ty)``."""
         pts = np.asarray(points_m, dtype=np.float64)
         tx = pts[:, 0] * float(self._ppm)
-        ty = float(self._texture.shape[0]) - pts[:, 1] * float(self._ppm)
+        ty = float(self._tex_h) - pts[:, 1] * float(self._ppm)
         return np.column_stack((tx, ty))
 
     def start_pose(self) -> VehicleState:
@@ -197,8 +199,8 @@ class RaceTrackMap:
 
     def _render_texture(self) -> np.ndarray:
         """Render dark asphalt, red-white curbs, dashed centerline, and start line."""
-        tex_w = int(math.ceil(self._world_width_m * self._ppm))
-        tex_h = int(math.ceil(self._world_height_m * self._ppm))
+        tex_w = self._tex_w
+        tex_h = self._tex_h
         # Mat background: dark studio/floor green-gray
         tex = np.full((tex_h, tex_w, 3), (36, 44, 38), dtype=np.uint8)
 
