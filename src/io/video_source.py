@@ -55,7 +55,7 @@ class OpenCVVideoSource(FrameSource):
                 f"fallback_fps must be finite and > 0, got {fallback_fps}."
             )
 
-        self._is_file = False
+        self._is_file: bool = False
         self._raw_source: str | int
         if isinstance(source, bool):
             raise ConfigurationError("source must be a path, stream URL, or int index.")
@@ -83,36 +83,53 @@ class OpenCVVideoSource(FrameSource):
                 f"source must be str, Path, or int, got {type(source).__name__}."
             )
 
-        self._source_id = (
+        self._source_id: str = (
             source_id.strip() if isinstance(source_id, str) and source_id.strip() else default_id
         )
-        self._cap = cv2.VideoCapture(self._raw_source)
-        if not self._cap.isOpened():
-            self._cap.release()
-            raise MediaIOError(f"Failed to open video source: {self._raw_source}")
-
-        reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS))
-        if math.isfinite(reported_fps) and reported_fps > 0.0:
-            self._fps = reported_fps
-        elif fallback_fps is not None:
-            self._fps = float(fallback_fps)
-        else:
-            self._cap.release()
+        try:
+            self._cap: cv2.VideoCapture = cv2.VideoCapture(self._raw_source)
+        except cv2.error as exc:
             raise MediaIOError(
-                f"Video source reported invalid FPS ({reported_fps}) and no fallback_fps was provided."
-            )
-
-        width = int(round(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
-        height = int(round(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
-        if width <= 0 or height <= 0:
-            self._cap.release()
-            raise MediaIOError(
-                f"Video source reported invalid frame dimensions: {(width, height)}."
-            )
-
-        self._frame_size = (width, height)
-        self._frame_index = 0
+                f"Failed to open video source: {self._raw_source}."
+            ) from exc
         self._closed = False
+
+        try:
+            if not self._cap.isOpened():
+                raise MediaIOError(f"Failed to open video source: {self._raw_source}")
+
+            reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS))
+            if math.isfinite(reported_fps) and reported_fps > 0.0:
+                self._fps: float = reported_fps
+            elif fallback_fps is not None:
+                self._fps = float(fallback_fps)
+            else:
+                raise MediaIOError(
+                    f"Video source reported invalid FPS ({reported_fps}) "
+                    "and no fallback_fps was provided."
+                )
+
+            width = int(round(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+            height = int(round(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            if width <= 0 or height <= 0:
+                raise MediaIOError(
+                    f"Video source reported invalid frame dimensions: {(width, height)}."
+                )
+
+            self._frame_size: tuple[int, int] = (width, height)
+            self._frame_index: int = 0
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                exc.add_note(f"Video source cleanup also failed: {cleanup_error}")
+            if isinstance(exc, MediaIOError):
+                raise
+            if isinstance(exc, Exception):
+                raise MediaIOError(
+                    f"Failed to inspect video source {self._raw_source}."
+                ) from exc
+            raise
 
     @property
     def fps(self) -> float:
@@ -133,7 +150,10 @@ class OpenCVVideoSource(FrameSource):
         """Read and return the next ``FramePacket``, or ``None`` at end-of-stream."""
         if self._closed:
             return None
-        ok, image = self._cap.read()
+        try:
+            ok, image = self._cap.read()
+        except cv2.error as exc:
+            raise MediaIOError(f"Failed to read video source {self._raw_source}.") from exc
         if not ok or image is None:
             return None
 
@@ -151,8 +171,15 @@ class OpenCVVideoSource(FrameSource):
         """Seek a video file source back to frame 0 and reset frame indexing."""
         if self._closed:
             raise MediaIOError("Cannot reset a closed OpenCVVideoSource.")
-        if self._is_file:
-            self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        try:
+            if self._is_file and not self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0):
+                raise MediaIOError(
+                    f"Failed to seek video source {self._raw_source} to frame 0."
+                )
+        except cv2.error as exc:
+            raise MediaIOError(
+                f"Failed to seek video source {self._raw_source} to frame 0."
+            ) from exc
         self._frame_index = 0
 
     def release(self) -> None:
@@ -163,4 +190,7 @@ class OpenCVVideoSource(FrameSource):
         """Release the underlying ``cv2.VideoCapture`` idempotently."""
         if not self._closed:
             self._closed = True
-            self._cap.release()
+            try:
+                self._cap.release()
+            except cv2.error as exc:
+                raise MediaIOError(f"Failed to release video source {self._raw_source}.") from exc

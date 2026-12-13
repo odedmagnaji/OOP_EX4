@@ -11,11 +11,18 @@ import pytest
 
 from src.control import PIDLaneController
 from src.core import (
+    ActuatorConnectionError,
+    ConfigurationError,
     ControlCommand,
     FramePacket,
+    FrameSource,
+    InvalidControlCommandError,
+    InvalidFrameError,
     LaneDetector,
     LaneGeometry,
     MediaIOError,
+    TelemetrySink,
+    VehicleActuator,
 )
 from src.engine import RaceEngine, run_video_file
 from src.geom import BicycleKinematicsModel, LaneMath, PerspectiveTransformer
@@ -81,11 +88,204 @@ def _read_csv_rows(csv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
         return (list(reader.fieldnames), rows)
 
 
+def _count_different_video_pairs(original_path: Path, overlay_path: Path) -> int:
+    original = cv2.VideoCapture(str(original_path))
+    overlay = cv2.VideoCapture(str(overlay_path))
+    assert original.isOpened()
+    assert overlay.isOpened()
+    different_pairs = 0
+    try:
+        while True:
+            original_ok, original_frame = original.read()
+            overlay_ok, overlay_frame = overlay.read()
+            assert original_ok == overlay_ok
+            if not original_ok:
+                break
+            assert original_frame is not None
+            assert overlay_frame is not None
+            if not np.array_equal(original_frame, overlay_frame):
+                different_pairs += 1
+    finally:
+        original.release()
+        overlay.release()
+    return different_pairs
+
+
+class _FakeVideoCapture:
+    def __init__(self, fps: float, frames: list[np.ndarray] | None = None) -> None:
+        self._fps: float = fps
+        self._frames: list[np.ndarray] = (
+            frames if frames is not None else []
+        )
+        self._frame_index: int = 0
+        self._release_calls: int = 0
+
+    @property
+    def release_calls(self) -> int:
+        return self._release_calls
+
+    def isOpened(self) -> bool:
+        return self._release_calls == 0
+
+    def get(self, property_id: int) -> float:
+        if property_id == cv2.CAP_PROP_FPS:
+            return self._fps
+        if property_id == cv2.CAP_PROP_FRAME_WIDTH:
+            return 8.0
+        if property_id == cv2.CAP_PROP_FRAME_HEIGHT:
+            return 6.0
+        return 0.0
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if self._frame_index >= len(self._frames):
+            return (False, None)
+        frame = self._frames[self._frame_index]
+        self._frame_index += 1
+        return (True, frame.copy())
+
+    def set(self, property_id: int, value: float) -> bool:
+        if property_id == cv2.CAP_PROP_POS_FRAMES:
+            self._frame_index = int(value)
+            return True
+        return False
+
+    def release(self) -> None:
+        self._release_calls += 1
+
+
+class _SyntheticFrameSource(FrameSource):
+    def __init__(self, frame_count: int) -> None:
+        self._frame_count: int = frame_count
+        self._frame_index: int = 0
+        self._closed: bool = False
+
+    @property
+    def fps(self) -> float:
+        return 30.0
+
+    @property
+    def frame_size(self) -> tuple[int, int]:
+        return (320, 240)
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def read_frame(self) -> FramePacket | None:
+        if self._closed or self._frame_index >= self._frame_count:
+            return None
+        index = self._frame_index
+        self._frame_index += 1
+        return FramePacket(
+            image=np.zeros((240, 320, 3), dtype=np.uint8),
+            frame_index=index,
+            timestamp_sec=index / self.fps,
+            source_id="synthetic",
+        )
+
+    def reset(self) -> None:
+        if self._closed:
+            raise MediaIOError("Cannot reset a closed synthetic source.")
+        self._frame_index = 0
+
+    def close(self) -> None:
+        self._closed = True
+
+
 class TestVideoSourceAndNullActuator:
     def test_missing_video_source_raises_media_io_error(self, tmp_path: Path) -> None:
         missing = tmp_path / "does_not_exist.mp4"
         with pytest.raises(MediaIOError):
             OpenCVVideoSource(missing)
+
+    @pytest.mark.parametrize("reported_fps", [0.0, float("nan"), float("inf")])
+    def test_invalid_video_fps_requires_fallback(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        reported_fps: float,
+    ) -> None:
+        source_path = tmp_path / "fake.mp4"
+        source_path.touch()
+        capture = _FakeVideoCapture(reported_fps)
+        def capture_for_path(source: str | int) -> _FakeVideoCapture:
+            assert str(source) == str(source_path)
+            return capture
+
+        monkeypatch.setattr("src.io.video_source.cv2.VideoCapture", capture_for_path)
+
+        with pytest.raises(MediaIOError, match="invalid FPS"):
+            OpenCVVideoSource(source_path)
+        assert capture.release_calls == 1
+
+    @pytest.mark.parametrize("reported_fps", [0.0, float("nan"), float("inf")])
+    def test_invalid_video_fps_uses_valid_fallback_and_stops_at_eof(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        reported_fps: float,
+    ) -> None:
+        source_path = tmp_path / "fake.mp4"
+        source_path.touch()
+        capture = _FakeVideoCapture(reported_fps)
+        def capture_for_path(source: str | int) -> _FakeVideoCapture:
+            assert str(source) == str(source_path)
+            return capture
+
+        monkeypatch.setattr("src.io.video_source.cv2.VideoCapture", capture_for_path)
+
+        source = OpenCVVideoSource(source_path, fallback_fps=24.0)
+        assert source.fps == pytest.approx(24.0)
+        assert source.read_frame() is None
+        assert source.read_frame() is None
+        source.close()
+        source.close()
+        assert source.is_open is False
+        assert capture.release_calls == 1
+
+    @pytest.mark.parametrize("fallback_fps", [0.0, float("nan"), float("inf")])
+    def test_invalid_fallback_fps_is_rejected(
+        self, tmp_path: Path, fallback_fps: float
+    ) -> None:
+        source_path = tmp_path / "fake.mp4"
+        source_path.touch()
+        with pytest.raises(ConfigurationError):
+            OpenCVVideoSource(source_path, fallback_fps=fallback_fps)
+
+    def test_io_classes_inherit_contracts_and_context_managers_close(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert OpenCVVideoSource.__bases__ == (FrameSource,)
+        assert RaceSessionRecorder.__bases__ == (TelemetrySink,)
+        assert NullActuator.__bases__ == (VehicleActuator,)
+        source_path = tmp_path / "fake.mp4"
+        source_path.touch()
+        capture = _FakeVideoCapture(
+            30.0, [np.zeros((6, 8, 3), dtype=np.uint8)]
+        )
+
+        def capture_for_path(source: str | int) -> _FakeVideoCapture:
+            assert str(source) == str(source_path)
+            return capture
+
+        monkeypatch.setattr("src.io.video_source.cv2.VideoCapture", capture_for_path)
+        video_source = OpenCVVideoSource(source_path)
+        with video_source:
+            assert video_source.read_frame() is not None
+        assert video_source.is_open is False
+        assert capture.release_calls == 1
+
+        recorder = RaceSessionRecorder(
+            fps=30.0, frame_size=(320, 240), output_dir=tmp_path / "context"
+        )
+        with recorder:
+            assert recorder.is_finalized is False
+        assert recorder.is_finalized is True
+
+        actuator = NullActuator()
+        with actuator:
+            assert actuator.is_closed is False
+        assert actuator.is_closed is True
 
     def test_null_actuator_tracks_commands_and_emergency_stop(self) -> None:
         act = NullActuator()
@@ -101,6 +301,92 @@ class TestVideoSourceAndNullActuator:
         assert act.last_command.speed == pytest.approx(0.0)
         act.close()
         assert act.is_closed is True
+
+
+class TestRaceSessionRecorder:
+    @pytest.mark.parametrize("fps", [0.0, -30.0, float("nan"), float("inf")])
+    def test_invalid_fps_is_rejected(self, tmp_path: Path, fps: float) -> None:
+        with pytest.raises(ConfigurationError):
+            RaceSessionRecorder(
+                fps=fps, frame_size=(320, 240), output_dir=tmp_path / "invalid_fps"
+            )
+
+    def test_frame_metadata_must_match_and_be_monotonic(self, tmp_path: Path) -> None:
+        recorder = RaceSessionRecorder(
+            fps=30.0, frame_size=(320, 240), output_dir=tmp_path / "metadata"
+        )
+        image = np.zeros((240, 320, 3), dtype=np.uint8)
+        frame0 = FramePacket(image=image, frame_index=0, timestamp_sec=1.0)
+        command0 = ControlCommand(
+            wheel=50.0, speed=40.0, frame_index=0, timestamp_sec=1.0
+        )
+
+        with pytest.raises(InvalidControlCommandError):
+            recorder.record_frame(
+                frame0,
+                image,
+                ControlCommand(
+                    wheel=50.0, speed=40.0, frame_index=1, timestamp_sec=1.0
+                ),
+            )
+        with pytest.raises(InvalidControlCommandError):
+            recorder.record_frame(
+                frame0,
+                image,
+                ControlCommand(
+                    wheel=50.0, speed=40.0, frame_index=0, timestamp_sec=0.5
+                ),
+            )
+
+        snapshot = frame0.image.copy()
+        recorder.record_frame(frame0, image.copy(), command0)
+        frame1 = FramePacket(image=image, frame_index=1, timestamp_sec=0.5)
+        with pytest.raises(InvalidFrameError, match="non-decreasing"):
+            recorder.record_frame(
+                frame1,
+                image,
+                ControlCommand(
+                    wheel=50.0, speed=40.0, frame_index=1, timestamp_sec=0.5
+                ),
+            )
+        assert np.array_equal(frame0.image, snapshot)
+        assert recorder.recorded_frames == 1
+
+        recorder.finalize()
+        recorder.finalize()
+        fields, rows = _read_csv_rows(recorder.telemetry_csv_path)
+        assert recorder.is_finalized is True
+        assert fields == ["time", "frame", "wheel", "speed"]
+        assert rows == [{"time": "1.0", "frame": "0", "wheel": "50.0", "speed": "40.0"}]
+
+    @pytest.mark.parametrize(
+        ("recorder_fps", "recorder_size"),
+        [(25.0, (320, 240)), (30.0, (640, 480))],
+    )
+    def test_engine_rejects_recorder_not_aligned_with_source(
+        self,
+        tmp_path: Path,
+        recorder_fps: float,
+        recorder_size: tuple[int, int],
+    ) -> None:
+        source = _SyntheticFrameSource(frame_count=1)
+        recorder = RaceSessionRecorder(
+            fps=recorder_fps,
+            frame_size=recorder_size,
+            output_dir=tmp_path / "misaligned",
+        )
+        detector, _, _ = _build_vision_and_control()
+        try:
+            with pytest.raises(ConfigurationError, match="does not match"):
+                RaceEngine(
+                    source=source,
+                    detector=detector,
+                    controller=PIDLaneController(),
+                    actuator=NullActuator(),
+                    recorder=recorder,
+                )
+        finally:
+            recorder.finalize()
 
 
 class TestRaceEngineEndToEnd:
@@ -171,13 +457,27 @@ class TestRaceEngineEndToEnd:
         assert orig_n == ovl_n == len(rows) == result.recorded_frames
         assert orig_fps == pytest.approx(30.0, abs=0.1)
         assert ovl_fps == pytest.approx(30.0, abs=0.1)
+        assert orig_first.shape == ovl_first.shape == (240, 320, 3)
         assert not np.array_equal(orig_first, ovl_first)
+        assert _count_different_video_pairs(
+            result.original_video_path, result.overlay_video_path
+        ) > 0
 
+        raw_csv = result.telemetry_csv_path.read_bytes()
+        assert b"\r\n\r\n" not in raw_csv
+        timestamps: list[float] = []
+        assert [row["frame"] for row in rows] == [
+            str(index) for index in range(result.recorded_frames)
+        ]
         for row in rows:
+            timestamps.append(float(row["time"]))
             wheel = float(row["wheel"])
             speed = float(row["speed"])
+            assert np.isfinite((timestamps[-1], wheel, speed)).all()
+            assert timestamps[-1] >= 0.0
             assert 0.0 <= wheel <= 100.0
             assert 0.0 <= speed <= 100.0
+        assert timestamps == sorted(timestamps)
 
         # Replay recorded original.mp4 via OpenCVVideoSource + NullActuator
         replay_dir = tmp_path / "replay_run"
@@ -207,12 +507,8 @@ class TestRaceEngineEndToEnd:
         self, tmp_path: Path
     ) -> None:
         class FailingDetector(LaneDetector):
-            def __init__(self) -> None:
-                self.calls = 0
-
             def detect(self, frame: FramePacket) -> LaneGeometry:
-                self.calls += 1
-                if self.calls >= 3:
+                if frame.frame_index >= 2:
                     raise RuntimeError("simulated detector failure")
                 return LaneGeometry(
                     centerline_points=np.array([[120.0, 200.0], [120.0, 100.0]]),
@@ -222,15 +518,15 @@ class TestRaceEngineEndToEnd:
                     confidence=1.0,
                 )
 
-        sim = FPVSimulator(fps=30.0, max_sim_sec=5.0)
+        source = _SyntheticFrameSource(frame_count=5)
         actuator = NullActuator()
         recorder = RaceSessionRecorder(
-            fps=sim.fps,
-            frame_size=sim.frame_size,
+            fps=source.fps,
+            frame_size=source.frame_size,
             output_dir=tmp_path / "fail_run",
         )
         engine = RaceEngine(
-            source=sim,
+            source=source,
             detector=FailingDetector(),
             controller=PIDLaneController(),
             actuator=actuator,
@@ -243,11 +539,219 @@ class TestRaceEngineEndToEnd:
         assert actuator.emergency_stop_count == 1
         assert actuator.is_closed is True
         assert recorder.recorded_frames == 2
+        assert actuator.last_command is not None
+        assert actuator.last_command.wheel == pytest.approx(50.0)
+        assert actuator.last_command.speed == pytest.approx(0.0)
+        assert source.is_closed is True
 
         orig_n, _, _ = _count_video_frames_and_fps(recorder.original_video_path)
         ovl_n, _, _ = _count_video_frames_and_fps(recorder.overlay_video_path)
         _, rows = _read_csv_rows(recorder.telemetry_csv_path)
         assert orig_n == ovl_n == len(rows) == 2
+
+    def test_actuator_failure_still_dispatches_stop_and_closes_resources(
+        self, tmp_path: Path
+    ) -> None:
+        class StraightLaneDetector(LaneDetector):
+            def detect(self, frame: FramePacket) -> LaneGeometry:
+                center_x = float(frame.width) / 2.0
+                return LaneGeometry(
+                    centerline_points=np.array(
+                        [[center_x, 200.0], [center_x, 100.0]]
+                    ),
+                    poly_coeffs=np.array([0.0, 0.0, center_x]),
+                    lateral_offset=0.0,
+                    heading_error_rad=0.0,
+                    confidence=1.0,
+                )
+
+        class FailingActuator(NullActuator):
+            def apply_command(self, command: ControlCommand) -> None:
+                if command.speed > 0.0:
+                    raise ActuatorConnectionError("simulated actuator failure")
+                super().apply_command(command)
+
+        source = _SyntheticFrameSource(frame_count=2)
+        actuator = FailingActuator()
+        recorder = RaceSessionRecorder(
+            fps=source.fps,
+            frame_size=source.frame_size,
+            output_dir=tmp_path / "actuator_failure",
+        )
+        engine = RaceEngine(
+            source=source,
+            detector=StraightLaneDetector(),
+            controller=PIDLaneController(),
+            actuator=actuator,
+            recorder=recorder,
+        )
+
+        with pytest.raises(ActuatorConnectionError, match="simulated actuator failure"):
+            engine.run()
+
+        assert actuator.last_command == ControlCommand.stop()
+        assert actuator.emergency_stop_count == 1
+        assert actuator.is_closed is True
+        assert source.is_closed is True
+        assert recorder.is_finalized is True
+        _, rows = _read_csv_rows(recorder.telemetry_csv_path)
+        assert rows == []
+
+    def test_recorder_failure_preserves_prior_complete_samples(
+        self, tmp_path: Path
+    ) -> None:
+        class StraightLaneDetector(LaneDetector):
+            def detect(self, frame: FramePacket) -> LaneGeometry:
+                center_x = float(frame.width) / 2.0
+                return LaneGeometry(
+                    centerline_points=np.array(
+                        [[center_x, 200.0], [center_x, 100.0]]
+                    ),
+                    poly_coeffs=np.array([0.0, 0.0, center_x]),
+                    lateral_offset=0.0,
+                    heading_error_rad=0.0,
+                    confidence=1.0,
+                )
+
+        class FailingRecorder(RaceSessionRecorder):
+            def record_frame(
+                self,
+                original_frame: FramePacket,
+                overlay_frame: np.ndarray,
+                command: ControlCommand,
+            ) -> None:
+                if self.recorded_frames == 1:
+                    raise MediaIOError("simulated recorder failure")
+                super().record_frame(original_frame, overlay_frame, command)
+
+        source = _SyntheticFrameSource(frame_count=3)
+        actuator = NullActuator()
+        recorder = FailingRecorder(
+            fps=source.fps,
+            frame_size=source.frame_size,
+            output_dir=tmp_path / "recorder_failure",
+        )
+        engine = RaceEngine(
+            source=source,
+            detector=StraightLaneDetector(),
+            controller=PIDLaneController(),
+            actuator=actuator,
+            recorder=recorder,
+        )
+
+        with pytest.raises(MediaIOError, match="simulated recorder failure"):
+            engine.run()
+
+        assert actuator.last_command is not None
+        assert actuator.last_command.speed == pytest.approx(0.0)
+        assert actuator.emergency_stop_count == 1
+        assert recorder.recorded_frames == 1
+        assert recorder.is_finalized is True
+        orig_n, _, _ = _count_video_frames_and_fps(recorder.original_video_path)
+        ovl_n, _, _ = _count_video_frames_and_fps(recorder.overlay_video_path)
+        _, rows = _read_csv_rows(recorder.telemetry_csv_path)
+        assert orig_n == ovl_n == len(rows) == 1
+
+    def test_cleanup_errors_do_not_mask_run_error_or_skip_other_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        class FailingDetector(LaneDetector):
+            def detect(self, frame: FramePacket) -> LaneGeometry:
+                raise RuntimeError(f"primary detector error at frame {frame.frame_index}")
+
+        class FailingCloseSource(_SyntheticFrameSource):
+            def close(self) -> None:
+                super().close()
+                raise RuntimeError("source close error")
+
+        class FailingCleanupActuator(NullActuator):
+            def emergency_stop(self) -> None:
+                super().emergency_stop()
+                raise RuntimeError("emergency stop error")
+
+            def close(self) -> None:
+                super().close()
+                raise RuntimeError("actuator close error")
+
+        class FailingFinalizeRecorder(RaceSessionRecorder):
+            def __init__(
+                self,
+                *,
+                fps: float,
+                frame_size: tuple[int, int],
+                output_dir: Path,
+            ) -> None:
+                self.finalize_calls: int = 0
+                super().__init__(
+                    fps=fps, frame_size=frame_size, output_dir=output_dir
+                )
+
+            def finalize(self) -> None:
+                self.finalize_calls += 1
+                super().finalize()
+                raise RuntimeError("recorder finalize error")
+
+        source = FailingCloseSource(frame_count=2)
+        actuator = FailingCleanupActuator()
+        recorder = FailingFinalizeRecorder(
+            fps=source.fps,
+            frame_size=source.frame_size,
+            output_dir=tmp_path / "cleanup_errors",
+        )
+        engine = RaceEngine(
+            source=source,
+            detector=FailingDetector(),
+            controller=PIDLaneController(),
+            actuator=actuator,
+            recorder=recorder,
+        )
+
+        with pytest.raises(RuntimeError, match="primary detector error") as error:
+            engine.run()
+
+        notes = "\n".join(error.value.__notes__)
+        assert "emergency stop error" in notes
+        assert "recorder finalize error" in notes
+        assert "actuator close error" in notes
+        assert "source close error" in notes
+        assert actuator.last_command == ControlCommand.stop()
+        assert actuator.is_closed is True
+        assert source.is_closed is True
+        assert recorder.finalize_calls == 1
+        assert recorder.is_finalized is True
+
+    def test_empty_session_stops_and_writes_header_only(self, tmp_path: Path) -> None:
+        source = _SyntheticFrameSource(frame_count=0)
+        actuator = NullActuator()
+        recorder = RaceSessionRecorder(
+            fps=source.fps,
+            frame_size=source.frame_size,
+            output_dir=tmp_path / "empty_run",
+        )
+        engine = RaceEngine(
+            source=source,
+            detector=ClassicalLaneDetector(
+                LaneImagePreprocessor(
+                    PerspectiveTransformer.from_normalized(320, 240)
+                )
+            ),
+            controller=PIDLaneController(),
+            actuator=actuator,
+            recorder=recorder,
+        )
+
+        result = engine.run()
+
+        fields, rows = _read_csv_rows(recorder.telemetry_csv_path)
+        assert result.metrics.total_frames == 0
+        assert result.recorded_frames == 0
+        assert result.emergency_stop_called is True
+        assert fields == ["time", "frame", "wheel", "speed"]
+        assert rows == []
+        assert recorder.is_finalized is True
+        assert actuator.last_command is not None
+        assert actuator.last_command.speed == pytest.approx(0.0)
+        assert source.is_closed is True
 
     def test_renderer_does_not_mutate_original_frame_in_place(self, tmp_path: Path) -> None:
         sim = FPVSimulator(fps=30.0, max_sim_sec=2.0)
@@ -262,12 +766,21 @@ class TestRaceEngineEndToEnd:
         assert np.array_equal(frame.image, snapshot)
         assert not np.array_equal(overlay, snapshot)
 
-        # Also verify recorder rejects mismatched overlay dimensions
+        # Also verify recorder rejects mismatched frame dimensions.
         rec = RaceSessionRecorder(
             fps=30.0, frame_size=sim.frame_size, output_dir=tmp_path / "mismatch"
         )
         try:
-            with pytest.raises(Exception):
+            with pytest.raises(InvalidFrameError):
                 rec.record_frame(frame, np.zeros((10, 10, 3), dtype=np.uint8), cmd)
+            wrong_size = FramePacket(
+                image=np.zeros((10, 10, 3), dtype=np.uint8),
+                frame_index=frame.frame_index,
+                timestamp_sec=frame.timestamp_sec,
+            )
+            with pytest.raises(InvalidFrameError):
+                rec.record_frame(wrong_size, snapshot, cmd)
         finally:
             rec.finalize()
+            rec.finalize()
+        assert rec.is_finalized

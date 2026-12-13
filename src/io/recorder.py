@@ -49,7 +49,8 @@ class RaceSessionRecorder(TelemetrySink):
         ):
             raise ConfigurationError(f"fps must be finite and > 0, got {fps}.")
         if (
-            len(frame_size) != 2
+            not isinstance(frame_size, tuple)
+            or len(frame_size) != 2
             or isinstance(frame_size[0], bool)
             or isinstance(frame_size[1], bool)
             or not isinstance(frame_size[0], int)
@@ -60,18 +61,20 @@ class RaceSessionRecorder(TelemetrySink):
             raise ConfigurationError(
                 f"frame_size must be a positive (width, height) tuple, got {frame_size}."
             )
-        if not isinstance(fourcc, str) or len(fourcc) != 4:
+        if not isinstance(fourcc, str) or len(fourcc) != 4 or not fourcc.isascii():
             raise ConfigurationError(
                 f"fourcc must be a 4-character codec string, got {fourcc!r}."
             )
 
-        self._fps = float(fps)
-        self._frame_size = (frame_size[0], frame_size[1])
-        self._recorded_frames = 0
-        self._finalized = False
+        self._fps: float = float(fps)
+        self._frame_size: tuple[int, int] = (frame_size[0], frame_size[1])
+        self._recorded_frames: int = 0
+        self._finalized: bool = False
+        self._last_frame_index: int | None = None
+        self._last_timestamp_sec: float | None = None
 
         if output_dir is not None:
-            self._run_dir = Path(output_dir)
+            self._run_dir: Path = Path(output_dir)
         else:
             effective_id = (
                 run_id.strip()
@@ -80,43 +83,53 @@ class RaceSessionRecorder(TelemetrySink):
             )
             self._run_dir = Path("outputs") / "runs" / effective_id
 
-        self._run_dir.mkdir(parents=True, exist_ok=True)
-        self._original_path = self._run_dir / "original.mp4"
-        self._overlay_path = self._run_dir / "overlay.mp4"
-        self._csv_path = self._run_dir / "telemetry.csv"
+        try:
+            self._run_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise MediaIOError(f"Failed to create recording directory {self._run_dir}.") from exc
+        self._original_path: Path = self._run_dir / "original.mp4"
+        self._overlay_path: Path = self._run_dir / "overlay.mp4"
+        self._csv_path: Path = self._run_dir / "telemetry.csv"
 
-        codec = cv2.VideoWriter_fourcc(*fourcc)
         self._original_writer: cv2.VideoWriter | None = None
         self._overlay_writer: cv2.VideoWriter | None = None
         self._csv_file: TextIO | None = None
         self._csv_writer: csv.writer[str] | None = None
 
         try:
-            orig_writer = cv2.VideoWriter(
+            codec = cv2.VideoWriter_fourcc(*fourcc)
+            original_writer = cv2.VideoWriter(
                 str(self._original_path), codec, self._fps, self._frame_size
             )
-            if not orig_writer.isOpened():
-                orig_writer.release()
+            self._original_writer = original_writer
+            if not original_writer.isOpened():
                 raise MediaIOError(
                     f"Failed to open VideoWriter for {self._original_path} with codec {fourcc!r}."
                 )
-            self._original_writer = orig_writer
 
-            ovl_writer = cv2.VideoWriter(
+            overlay_writer = cv2.VideoWriter(
                 str(self._overlay_path), codec, self._fps, self._frame_size
             )
-            if not ovl_writer.isOpened():
-                ovl_writer.release()
+            self._overlay_writer = overlay_writer
+            if not overlay_writer.isOpened():
                 raise MediaIOError(
                     f"Failed to open VideoWriter for {self._overlay_path} with codec {fourcc!r}."
                 )
-            self._overlay_writer = ovl_writer
 
             self._csv_file = self._csv_path.open("w", encoding="utf-8", newline="")
             self._csv_writer = csv.writer(self._csv_file)
             self._csv_writer.writerow(self.CSV_HEADERS)
-        except Exception:
-            self.finalize()
+        except BaseException as exc:
+            try:
+                self.finalize()
+            except Exception as cleanup_error:
+                exc.add_note(f"Recorder cleanup also failed: {cleanup_error}")
+            if isinstance(exc, MediaIOError):
+                raise
+            if isinstance(exc, Exception):
+                raise MediaIOError(
+                    f"Failed to initialize recording in {self._run_dir}."
+                ) from exc
             raise
 
     @property
@@ -154,6 +167,11 @@ class RaceSessionRecorder(TelemetrySink):
         """Configured output video frame size ``(width, height)``."""
         return self._frame_size
 
+    @property
+    def is_finalized(self) -> bool:
+        """Return True after all output handles have been closed."""
+        return self._finalized
+
     def record_frame(
         self,
         original_frame: FramePacket,
@@ -170,6 +188,35 @@ class RaceSessionRecorder(TelemetrySink):
         if not isinstance(command, ControlCommand):
             raise InvalidControlCommandError(
                 f"command must be a ControlCommand, got {type(command).__name__}."
+            )
+        if command.frame_index != original_frame.frame_index:
+            raise InvalidControlCommandError(
+                f"command frame_index {command.frame_index} does not match "
+                f"original frame_index {original_frame.frame_index}."
+            )
+        if not math.isclose(
+            command.timestamp_sec,
+            original_frame.timestamp_sec,
+            rel_tol=0.0,
+            abs_tol=1e-9,
+        ):
+            raise InvalidControlCommandError(
+                "command timestamp_sec does not match original frame timestamp_sec."
+            )
+        if (
+            self._last_frame_index is not None
+            and original_frame.frame_index != self._last_frame_index + 1
+        ):
+            raise InvalidFrameError(
+                f"Expected frame_index {self._last_frame_index + 1}, got "
+                f"{original_frame.frame_index}."
+            )
+        if (
+            self._last_timestamp_sec is not None
+            and original_frame.timestamp_sec < self._last_timestamp_sec
+        ):
+            raise InvalidFrameError(
+                "original_frame timestamps must be non-decreasing."
             )
         if (
             not isinstance(overlay_frame, np.ndarray)
@@ -193,21 +240,39 @@ class RaceSessionRecorder(TelemetrySink):
                 f"does not match recorder frame_size {self._frame_size}."
             )
 
-        assert self._original_writer is not None
-        assert self._overlay_writer is not None
-        assert self._csv_writer is not None
-
-        self._original_writer.write(original_frame.image)
-        self._overlay_writer.write(overlay_frame)
-        self._csv_writer.writerow(
-            [
-                f"{command.timestamp_sec:.6f}",
-                command.frame_index,
-                f"{command.wheel:.4f}",
-                f"{command.speed:.4f}",
-            ]
-        )
+        if (
+            self._original_writer is None
+            or self._overlay_writer is None
+            or self._csv_writer is None
+        ):
+            raise MediaIOError("Recording output handles are not open.")
+        try:
+            if (
+                not self._original_writer.isOpened()
+                or not self._overlay_writer.isOpened()
+            ):
+                raise MediaIOError(
+                    "A video writer failed before recording the next frame."
+                )
+            self._original_writer.write(original_frame.image)
+            self._overlay_writer.write(overlay_frame)
+            self._csv_writer.writerow(
+                [
+                    repr(original_frame.timestamp_sec),
+                    original_frame.frame_index,
+                    repr(command.wheel),
+                    repr(command.speed),
+                ]
+            )
+        except MediaIOError:
+            raise
+        except Exception as exc:
+            raise MediaIOError(
+                f"Failed to write synchronized frame {original_frame.frame_index}."
+            ) from exc
         self._recorded_frames += 1
+        self._last_frame_index = original_frame.frame_index
+        self._last_timestamp_sec = original_frame.timestamp_sec
 
     def finalize(self) -> None:
         """Flush CSV buffers and close all video and CSV handles idempotently."""
@@ -215,14 +280,86 @@ class RaceSessionRecorder(TelemetrySink):
             return
         self._finalized = True
 
+        errors: list[BaseException] = []
         if self._original_writer is not None:
-            self._original_writer.release()
-            self._original_writer = None
+            try:
+                self._original_writer.release()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                self._original_writer = None
         if self._overlay_writer is not None:
-            self._overlay_writer.release()
-            self._overlay_writer = None
+            try:
+                self._overlay_writer.release()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                self._overlay_writer = None
         if self._csv_file is not None:
-            self._csv_file.flush()
-            self._csv_file.close()
-            self._csv_file = None
-            self._csv_writer = None
+            try:
+                self._csv_file.flush()
+            except BaseException as exc:
+                errors.append(exc)
+            try:
+                self._csv_file.close()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                self._csv_file = None
+                self._csv_writer = None
+
+        if self._recorded_frames > 0:
+            for path in (self._original_path, self._overlay_path):
+                try:
+                    self._verify_video(path)
+                except BaseException as exc:
+                    errors.append(exc)
+
+        if errors:
+            details = "; ".join(str(error) for error in errors)
+            error = MediaIOError(f"Failed to finalize synchronized recording: {details}")
+            raise error from errors[0]
+
+    def _verify_video(self, path: Path) -> None:
+        capture: cv2.VideoCapture | None = None
+        try:
+            capture = cv2.VideoCapture(str(path))
+            if not capture.isOpened():
+                raise MediaIOError(f"Failed to reopen recorded video {path}.")
+
+            actual_fps = float(capture.get(cv2.CAP_PROP_FPS))
+            tolerance = max(0.1, self._fps * 1e-3)
+            if not math.isfinite(actual_fps) or not math.isclose(
+                actual_fps, self._fps, rel_tol=0.0, abs_tol=tolerance
+            ):
+                raise MediaIOError(
+                    f"Recorded video {path} has FPS {actual_fps}, expected {self._fps}."
+                )
+
+            expected_w, expected_h = self._frame_size
+            frame_count = 0
+            while True:
+                ok, frame = capture.read()
+                if not ok or frame is None:
+                    break
+                if (frame.shape[1], frame.shape[0]) != (expected_w, expected_h):
+                    raise MediaIOError(
+                        f"Recorded video {path} has unexpected frame size "
+                        f"{(frame.shape[1], frame.shape[0])}."
+                    )
+                frame_count += 1
+            if frame_count != self._recorded_frames:
+                raise MediaIOError(
+                    f"Recorded video {path} contains {frame_count} frames; "
+                    f"expected {self._recorded_frames}."
+                )
+        except cv2.error as exc:
+            raise MediaIOError(f"Failed to verify recorded video {path}.") from exc
+        finally:
+            if capture is not None:
+                try:
+                    capture.release()
+                except cv2.error as exc:
+                    raise MediaIOError(
+                        f"Failed to release verification handle for {path}."
+                    ) from exc

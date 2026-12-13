@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import time
 
-from src.core.exceptions import ConfigurationError
+from src.core.exceptions import (
+    ConfigurationError,
+    InvalidControlCommandError,
+)
 from src.core.interfaces import (
     DrivingController,
     FrameRenderer,
@@ -16,7 +20,7 @@ from src.core.interfaces import (
     TelemetrySink,
     VehicleActuator,
 )
-from src.core.models import RaceMetrics
+from src.core.models import ControlCommand, FramePacket, RaceMetrics
 from src.io.actuators import NullActuator
 from src.io.recorder import RaceSessionRecorder
 from src.io.video_source import OpenCVVideoSource
@@ -87,6 +91,28 @@ class RaceEngine:
             raise ConfigurationError("renderer must be an instance of FrameRenderer.")
         if recorder is not None and not isinstance(recorder, TelemetrySink):
             raise ConfigurationError("recorder must be an instance of TelemetrySink.")
+        if isinstance(recorder, RaceSessionRecorder):
+            source_fps = source.fps
+            if (
+                isinstance(source_fps, bool)
+                or not isinstance(source_fps, (int, float))
+                or not math.isfinite(source_fps)
+                or source_fps <= 0.0
+            ):
+                raise ConfigurationError(
+                    f"FrameSource reported invalid FPS {source_fps}."
+                )
+            if not math.isclose(
+                recorder.fps, source_fps, rel_tol=0.0, abs_tol=1e-6
+            ):
+                raise ConfigurationError(
+                    f"Recorder FPS {recorder.fps} does not match source FPS {source_fps}."
+                )
+            if recorder.frame_size != source.frame_size:
+                raise ConfigurationError(
+                    f"Recorder frame_size {recorder.frame_size} does not match "
+                    f"source frame_size {source.frame_size}."
+                )
         if max_frames is not None and (
             isinstance(max_frames, bool)
             or not isinstance(max_frames, int)
@@ -95,17 +121,21 @@ class RaceEngine:
             raise ConfigurationError(
                 f"max_frames must be a positive integer or None, got {max_frames}."
             )
+        if not isinstance(close_source, bool) or not isinstance(close_actuator, bool):
+            raise ConfigurationError("close_source and close_actuator must be bool values.")
+        if stop_condition is not None and not callable(stop_condition):
+            raise ConfigurationError("stop_condition must be callable or None.")
 
-        self._source = source
-        self._detector = detector
-        self._controller = controller
-        self._actuator = actuator
-        self._renderer = renderer
-        self._recorder = recorder
-        self._max_frames = max_frames
-        self._stop_condition = stop_condition
-        self._close_source = close_source
-        self._close_actuator = close_actuator
+        self._source: FrameSource = source
+        self._detector: LaneDetector = detector
+        self._controller: DrivingController = controller
+        self._actuator: VehicleActuator = actuator
+        self._renderer: FrameRenderer | None = renderer
+        self._recorder: TelemetrySink | None = recorder
+        self._max_frames: int | None = max_frames
+        self._stop_condition: Callable[[], bool] | None = stop_condition
+        self._close_source: bool = close_source
+        self._close_actuator: bool = close_actuator
 
     def run(self, *, reset_source: bool = True) -> RaceSessionResult:
         """Run the autonomous control loop to completion with safe cleanup."""
@@ -114,11 +144,23 @@ class RaceEngine:
         abs_lat_sum = 0.0
         max_abs_lat = 0.0
         last_timestamp = 0.0
-        source_fps = self._source.fps
+        source_fps: float = 0.0
         emergency_stop_called = False
+        last_frame: FramePacket | None = None
+        primary_error: BaseException | None = None
 
         wall_start = time.perf_counter()
         try:
+            source_fps = self._source.fps
+            if (
+                isinstance(source_fps, bool)
+                or not isinstance(source_fps, (int, float))
+                or not math.isfinite(source_fps)
+                or source_fps <= 0.0
+            ):
+                raise ConfigurationError(
+                    f"FrameSource reported invalid FPS {source_fps}."
+                )
             if reset_source:
                 self._source.reset()
             self._controller.reset()
@@ -132,6 +174,7 @@ class RaceEngine:
                 original_frame = self._source.read_frame()
                 if original_frame is None:
                     break
+                last_frame = original_frame
 
                 lane = self._detector.detect(original_frame)
                 command = self._controller.compute_command(
@@ -139,6 +182,18 @@ class RaceEngine:
                     original_frame.frame_index,
                     original_frame.timestamp_sec,
                 )
+                if (
+                    command.frame_index != original_frame.frame_index
+                    or not math.isclose(
+                        command.timestamp_sec,
+                        original_frame.timestamp_sec,
+                        rel_tol=0.0,
+                        abs_tol=1e-9,
+                    )
+                ):
+                    raise InvalidControlCommandError(
+                        "Controller command metadata must match its source frame."
+                    )
                 overlay_frame = (
                     self._renderer.render(original_frame, lane, command)
                     if self._renderer is not None
@@ -156,27 +211,17 @@ class RaceEngine:
                     max_abs_lat = abs_lat
                 last_timestamp = original_frame.timestamp_sec
                 total_frames += 1
+        except BaseException as exc:
+            primary_error = exc
         finally:
-            try:
-                self._actuator.emergency_stop()
-                emergency_stop_called = True
-            except Exception:
-                pass
-            if self._recorder is not None:
-                try:
-                    self._recorder.finalize()
-                except Exception:
-                    pass
-            if self._close_actuator:
-                try:
-                    self._actuator.close()
-                except Exception:
-                    pass
-            if self._close_source:
-                try:
-                    self._source.close()
-                except Exception:
-                    pass
+            emergency_stop_called, cleanup_errors = self._cleanup(last_frame)
+
+        if primary_error is not None:
+            for cleanup_error in cleanup_errors:
+                primary_error.add_note(f"Cleanup also failed: {cleanup_error}")
+            raise primary_error.with_traceback(primary_error.__traceback__)
+        if cleanup_errors:
+            raise BaseExceptionGroup("RaceEngine cleanup failed.", cleanup_errors)
 
         wall_elapsed = max(1e-9, time.perf_counter() - wall_start)
         mean_abs_lat = abs_lat_sum / total_frames if total_frames > 0 else 0.0
@@ -210,6 +255,46 @@ class RaceEngine:
             emergency_stop_called=emergency_stop_called,
         )
 
+    def _cleanup(
+        self, last_frame: FramePacket | None
+    ) -> tuple[bool, list[BaseException]]:
+        """Stop the actuator and independently attempt every owned resource cleanup."""
+        errors: list[BaseException] = []
+        emergency_stop_called = False
+        stop_command = (
+            ControlCommand.stop(
+                frame_index=last_frame.frame_index,
+                timestamp_sec=last_frame.timestamp_sec,
+            )
+            if last_frame is not None
+            else ControlCommand.stop()
+        )
+        try:
+            self._actuator.apply_command(stop_command)
+        except BaseException as exc:
+            errors.append(exc)
+        try:
+            self._actuator.emergency_stop()
+            emergency_stop_called = True
+        except BaseException as exc:
+            errors.append(exc)
+        if self._recorder is not None:
+            try:
+                self._recorder.finalize()
+            except BaseException as exc:
+                errors.append(exc)
+        if self._close_actuator:
+            try:
+                self._actuator.close()
+            except BaseException as exc:
+                errors.append(exc)
+        if self._close_source:
+            try:
+                self._source.close()
+            except BaseException as exc:
+                errors.append(exc)
+        return (emergency_stop_called, errors)
+
 
 def run_video_file(
     video_path: str | Path,
@@ -231,8 +316,11 @@ def run_video_file(
             output_dir=output_dir,
             run_id=run_id,
         )
-    except Exception:
-        source.close()
+    except BaseException as exc:
+        try:
+            source.close()
+        except BaseException as cleanup_error:
+            exc.add_note(f"Source cleanup also failed: {cleanup_error}")
         raise
 
     actuator = NullActuator()
