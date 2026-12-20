@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import math
+from typing import Literal
 
 import cv2
 import numpy as np
 
 from src.core.exceptions import ConfigurationError, SimulationBoundsError
 from src.core.models import VehicleState
+
+TrackPreset = Literal["default", "lab_pink", "lab_white_1", "lab_white_2"]
+_LAB_PRESETS: tuple[str, ...] = ("lab_pink", "lab_white_1", "lab_white_2")
 
 
 def _catmull_rom_closed(waypoints: np.ndarray, samples_per_segment: int = 40) -> np.ndarray:
@@ -46,27 +50,50 @@ class RaceTrackMap:
     def __init__(
         self,
         *,
-        track_half_width_m: float = 0.30,
-        pixels_per_meter: int = 200,
+        track_preset: TrackPreset = "default",
+        track_half_width_m: float | None = None,
+        pixels_per_meter: int | None = None,
         mat_padding_m: float = 0.90,
+        distractors: bool = False,
     ) -> None:
         """Build the closed track centerline and pre-render the mat texture."""
+        if track_preset not in ("default", *_LAB_PRESETS):
+            raise ConfigurationError(
+                f"track_preset must be one of ('default', 'lab_pink', 'lab_white_1', 'lab_white_2'), "
+                f"got {track_preset!r}."
+            )
+        if not isinstance(distractors, bool):
+            raise ConfigurationError("distractors must be a bool.")
+
+        is_lab = track_preset in _LAB_PRESETS
+        eff_half_width = (
+            track_half_width_m
+            if track_half_width_m is not None
+            else (0.065 if is_lab else 0.30)
+        )
+        eff_ppm = (
+            pixels_per_meter
+            if pixels_per_meter is not None
+            else (800 if is_lab else 200)
+        )
+        min_hw = 0.02 if is_lab else 0.05
+
         if (
-            isinstance(track_half_width_m, bool)
-            or not isinstance(track_half_width_m, (int, float))
-            or not math.isfinite(track_half_width_m)
-            or track_half_width_m <= 0.05
+            isinstance(eff_half_width, bool)
+            or not isinstance(eff_half_width, (int, float))
+            or not math.isfinite(eff_half_width)
+            or eff_half_width <= min_hw
         ):
             raise ConfigurationError(
-                f"track_half_width_m must be > 0.05, got {track_half_width_m}."
+                f"track_half_width_m must be > {min_hw}, got {eff_half_width}."
             )
         if (
-            isinstance(pixels_per_meter, bool)
-            or not isinstance(pixels_per_meter, int)
-            or pixels_per_meter < 50
+            isinstance(eff_ppm, bool)
+            or not isinstance(eff_ppm, int)
+            or eff_ppm < 50
         ):
             raise ConfigurationError(
-                f"pixels_per_meter must be an integer >= 50, got {pixels_per_meter}."
+                f"pixels_per_meter must be an integer >= 50, got {eff_ppm}."
             )
         if (
             isinstance(mat_padding_m, bool)
@@ -78,39 +105,47 @@ class RaceTrackMap:
                 f"mat_padding_m must be >= 0.2, got {mat_padding_m}."
             )
 
-        self._half_width_m: float = float(track_half_width_m)
-        self._ppm: int = pixels_per_meter
+        self._preset: TrackPreset = track_preset
+        self._distractors: bool = distractors
+        self._half_width_m: float = float(eff_half_width)
+        self._ppm: int = eff_ppm
 
-        # Closed loop (CCW) with long bottom straight, right hairpin, top chicane, left hairpin
-        waypoints = np.array(
-            [
-                [1.40, 0.95],
-                [2.60, 0.95],
-                [3.90, 0.95],
-                [4.65, 1.35],
-                [4.80, 2.00],
-                [4.50, 2.65],
-                [3.70, 2.90],
-                [2.90, 2.55],
-                [2.20, 2.25],
-                [1.50, 2.65],
-                [0.95, 2.50],
-                [0.75, 1.75],
-                [0.95, 1.15],
-            ],
-            dtype=np.float64,
-        )
-        # Keep the tightest hairpin radius larger than the drivable half-width.
-        waypoints *= 1.3
-        raw_loop = _catmull_rom_closed(waypoints, samples_per_segment=45)
+        if is_lab:
+            raw_loop = self._build_lab_centerline(track_preset)
+            self._centerline: np.ndarray = raw_loop
+            self._world_width_m: float = 1.00
+            self._world_height_m: float = 0.70
+        else:
+            # Closed loop (CCW) with long bottom straight, right hairpin, top chicane, left hairpin
+            waypoints = np.array(
+                [
+                    [1.40, 0.95],
+                    [2.60, 0.95],
+                    [3.90, 0.95],
+                    [4.65, 1.35],
+                    [4.80, 2.00],
+                    [4.50, 2.65],
+                    [3.70, 2.90],
+                    [2.90, 2.55],
+                    [2.20, 2.25],
+                    [1.50, 2.65],
+                    [0.95, 2.50],
+                    [0.75, 1.75],
+                    [0.95, 1.15],
+                ],
+                dtype=np.float64,
+            )
+            # Keep the tightest hairpin radius larger than the drivable half-width.
+            waypoints *= 1.3
+            raw_loop = _catmull_rom_closed(waypoints, samples_per_segment=45)
 
-        # Shift so minimum coordinate has mat_padding_m margin
-        min_xy = np.min(raw_loop, axis=0) - mat_padding_m
-        self._centerline: np.ndarray = raw_loop - min_xy
-        max_xy = np.max(self._centerline, axis=0) + mat_padding_m
+            # Shift so minimum coordinate has mat_padding_m margin
+            min_xy = np.min(raw_loop, axis=0) - mat_padding_m
+            self._centerline = raw_loop - min_xy
+            max_xy = np.max(self._centerline, axis=0) + mat_padding_m
+            self._world_width_m = float(max_xy[0])
+            self._world_height_m = float(max_xy[1])
 
-        self._world_width_m: float = float(max_xy[0])
-        self._world_height_m: float = float(max_xy[1])
         self._tex_w: int = int(math.ceil(self._world_width_m * self._ppm))
         self._tex_h: int = int(math.ceil(self._world_height_m * self._ppm))
 
@@ -165,6 +200,87 @@ class RaceTrackMap:
     def texture(self) -> np.ndarray:
         """Top-down BGR ``uint8`` texture of the racing mat (read-only view)."""
         return self._texture
+
+    @property
+    def board_size_m(self) -> tuple[float, float]:
+        """Physical mat dimensions ``(width_m, height_m)``."""
+        return (self._world_width_m, self._world_height_m)
+
+    @property
+    def centerline_points_m(self) -> np.ndarray:
+        """Copy of the ``(N, 2)`` world centerline coordinates in meters."""
+        return self._centerline.copy()
+
+    @property
+    def track_preset(self) -> TrackPreset:
+        """Active track preset identifier."""
+        return self._preset
+
+    @staticmethod
+    def _build_lab_centerline(preset: TrackPreset) -> np.ndarray:
+        """Return a smooth closed ``(N, 2)`` centerline strictly inside ``1.00 x 0.70 m``."""
+        if preset == "lab_pink":
+            # Long left straight, top turn, double-notch / two horseshoes on right
+            waypoints = np.array(
+                [
+                    [0.16, 0.22],
+                    [0.16, 0.48],
+                    [0.24, 0.57],
+                    [0.50, 0.57],
+                    [0.78, 0.57],
+                    [0.86, 0.50],
+                    [0.82, 0.41],
+                    [0.64, 0.38],
+                    [0.64, 0.31],
+                    [0.82, 0.28],
+                    [0.86, 0.19],
+                    [0.76, 0.13],
+                    [0.46, 0.13],
+                    [0.22, 0.13],
+                ],
+                dtype=np.float64,
+            )
+        elif preset == "lab_white_1":
+            # Long right straight, prominent S / double hairpin on the left
+            waypoints = np.array(
+                [
+                    [0.84, 0.48],
+                    [0.84, 0.22],
+                    [0.76, 0.13],
+                    [0.48, 0.13],
+                    [0.22, 0.13],
+                    [0.14, 0.21],
+                    [0.20, 0.29],
+                    [0.40, 0.33],
+                    [0.40, 0.40],
+                    [0.20, 0.44],
+                    [0.14, 0.51],
+                    [0.24, 0.57],
+                    [0.54, 0.57],
+                    [0.78, 0.57],
+                ],
+                dtype=np.float64,
+            )
+        else:
+            # lab_white_2: long left straight, rounded C/S curve on the right
+            waypoints = np.array(
+                [
+                    [0.16, 0.22],
+                    [0.16, 0.48],
+                    [0.24, 0.57],
+                    [0.56, 0.57],
+                    [0.80, 0.54],
+                    [0.85, 0.43],
+                    [0.74, 0.35],
+                    [0.76, 0.25],
+                    [0.84, 0.17],
+                    [0.72, 0.13],
+                    [0.44, 0.13],
+                    [0.22, 0.13],
+                ],
+                dtype=np.float64,
+            )
+        return _catmull_rom_closed(waypoints, samples_per_segment=40)
 
     def world_to_texture(self, points_m: np.ndarray) -> np.ndarray:
         """Convert ``(N, 2)`` world ``(x, y)`` meters to texture pixel ``(tx, ty)``."""
@@ -231,7 +347,9 @@ class RaceTrackMap:
         return float(self._cum_arc_m[idx] / self._total_length_m)
 
     def _render_texture(self) -> np.ndarray:
-        """Render dark asphalt, red-white curbs, dashed centerline, and start line."""
+        """Render mat surface, lane borders, dashed centerline, and start line."""
+        if self._preset in _LAB_PRESETS:
+            return self._render_lab_texture()
         tex_w = self._tex_w
         tex_h = self._tex_h
         # Mat background: dark studio/floor green-gray
@@ -327,6 +445,114 @@ class RaceTrackMap:
                         (int(round(px_pt[0])), int(round(px_pt[1]))),
                         r_px,
                         (210, 210, 210),
+                        thickness=-1,
+                    )
+
+        return tex
+
+    def _render_lab_texture(self) -> np.ndarray:
+        """Render a 1.00 x 0.70 m light-background lab track with black marker lines."""
+        tex_w = self._tex_w
+        tex_h = self._tex_h
+        bg_color = (195, 175, 232) if self._preset == "lab_pink" else (242, 242, 240)
+        tex = np.full((tex_h, tex_w, 3), bg_color, dtype=np.uint8)
+
+        center_px = self.world_to_texture(self._centerline)
+        left_px = self.world_to_texture(
+            self._centerline - self._right_normals * self._half_width_m
+        )
+        right_px = self.world_to_texture(
+            self._centerline + self._right_normals * self._half_width_m
+        )
+
+        border_thickness = max(2, int(round(0.005 * self._ppm)))
+        for edge_px in (left_px, right_px):
+            cv2.polylines(
+                tex,
+                [np.round(edge_px).astype(np.int32).reshape(-1, 1, 2)],
+                isClosed=True,
+                color=(18, 18, 18),
+                thickness=border_thickness,
+                lineType=cv2.LINE_AA,
+            )
+
+        dash_thickness = max(2, int(round(0.004 * self._ppm)))
+        num_pts = self._centerline.shape[0]
+        dash_len = 5 if self._preset == "lab_white_1" else 7
+        dash_step = 18 if self._preset == "lab_white_1" else 14
+        for start in range(0, num_pts, dash_step):
+            end = min(num_pts, start + dash_len)
+            seg = np.round(center_px[start:end]).astype(np.int32).reshape(-1, 1, 2)
+            if seg.shape[0] >= 2:
+                cv2.polylines(
+                    tex,
+                    [seg],
+                    isClosed=False,
+                    color=(22, 22, 22),
+                    thickness=dash_thickness,
+                    lineType=cv2.LINE_AA,
+                )
+
+        # Checkered start/finish bar
+        p_center = self._centerline[0]
+        n_vec = self._right_normals[0]
+        t_vec = self._tangents[0]
+        num_checks = 6
+        check_step = (2.0 * self._half_width_m * 0.8) / num_checks
+        for row in range(2):
+            for col in range(num_checks):
+                if (row + col) % 2 == 0:
+                    lat = -self._half_width_m * 0.8 + (col + 0.5) * check_step
+                    lon = (row - 0.5) * check_step
+                    world_pt = p_center + lat * n_vec + lon * t_vec
+                    px_pt = self.world_to_texture(world_pt[None, :])[0]
+                    r_px = max(2, int(round(0.4 * check_step * self._ppm)))
+                    cv2.circle(
+                        tex,
+                        (int(round(px_pt[0])), int(round(px_pt[1]))),
+                        r_px,
+                        (25, 25, 25),
+                        thickness=-1,
+                    )
+
+        if self._distractors:
+            if self._preset == "lab_pink":
+                # Blue-white arrow sign inside right area + tiny corner text marks
+                sign_center = self.world_to_texture(np.array([[0.50, 0.35]]))[0]
+                cx, cy = int(round(sign_center[0])), int(round(sign_center[1]))
+                cv2.rectangle(
+                    tex,
+                    (cx - 28, cy - 18),
+                    (cx + 28, cy + 18),
+                    (205, 95, 20),
+                    thickness=-1,
+                )
+                cv2.arrowedLine(
+                    tex,
+                    (cx - 16, cy),
+                    (cx + 16, cy),
+                    (245, 245, 245),
+                    thickness=3,
+                    tipLength=0.35,
+                )
+                cv2.putText(
+                    tex,
+                    "LAB",
+                    (18, 28),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    (40, 40, 40),
+                    1,
+                )
+            elif self._preset == "lab_white_2":
+                # Light marker smudges near outer corners
+                smudge_px = self.world_to_texture(np.array([[0.93, 0.64], [0.06, 0.06]]))
+                for sx, sy in smudge_px:
+                    cv2.circle(
+                        tex,
+                        (int(round(sx)), int(round(sy))),
+                        6,
+                        (140, 140, 140),
                         thickness=-1,
                     )
 

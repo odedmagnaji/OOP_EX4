@@ -9,6 +9,7 @@ import numpy as np
 
 from src.core.exceptions import ConfigurationError, SimulationBoundsError
 from src.core.models import FramePacket
+from src.sim.presets import TechFPVSimProfile
 from src.sim.track import RaceTrackMap
 
 
@@ -29,6 +30,8 @@ class FPVCameraRenderer:
         far_dist_m: float = 1.25,
         half_fov_width_m: float = 0.55,
         sky_color_bgr: tuple[int, int, int] = (28, 30, 36),
+        barrel_k1: float = 0.0,
+        top_right_occlusion: bool = False,
     ) -> None:
         """Configure the virtual FPV camera geometry and resolution."""
         if not isinstance(track, RaceTrackMap):
@@ -100,6 +103,51 @@ class FPVCameraRenderer:
             dtype=np.float32,
         )
         self._horizon_y: int = int(round(0.52 * fh))
+        self._barrel_k1: float = float(barrel_k1)
+        self._top_right_occlusion: bool = bool(top_right_occlusion)
+        self._remap_xy: tuple[np.ndarray, np.ndarray] | None = (
+            self._build_barrel_maps(frame_size[0], frame_size[1], self._barrel_k1)
+            if self._barrel_k1 != 0.0
+            else None
+        )
+
+    @classmethod
+    def from_tech_fpv(
+        cls,
+        track: RaceTrackMap,
+        *,
+        profile: TechFPVSimProfile | None = None,
+        frame_size: tuple[int, int] | None = None,
+        barrel_k1: float | None = None,
+        top_right_occlusion: bool = False,
+    ) -> FPVCameraRenderer:
+        """Create an ``FPVCameraRenderer`` configured from ``TechFPVSimProfile``."""
+        prof = profile if profile is not None else TechFPVSimProfile()
+        return cls(
+            track,
+            frame_size=frame_size if frame_size is not None else prof.frame_size,
+            near_dist_m=prof.near_dist_m,
+            far_dist_m=prof.far_dist_m,
+            half_fov_width_m=prof.half_fov_width_m,
+            sky_color_bgr=(210, 212, 216),
+            barrel_k1=prof.barrel_k1 if barrel_k1 is None else barrel_k1,
+            top_right_occlusion=top_right_occlusion,
+        )
+
+    @staticmethod
+    def _build_barrel_maps(
+        width: int, height: int, k1: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Precompute vectorized barrel-distortion remap grids."""
+        cx, cy = width / 2.0, height / 2.0
+        xs = (np.arange(width, dtype=np.float32) - cx) / max(1.0, cx)
+        ys = (np.arange(height, dtype=np.float32) - cy) / max(1.0, cy)
+        grid_x, grid_y = np.meshgrid(xs, ys)
+        r2 = grid_x * grid_x + grid_y * grid_y
+        scale = 1.0 + np.float32(k1) * r2
+        map_x = (grid_x * scale) * np.float32(cx) + np.float32(cx)
+        map_y = (grid_y * scale) * np.float32(cy) + np.float32(cy)
+        return (map_x, map_y)
 
     @property
     def frame_size(self) -> tuple[int, int]:
@@ -163,6 +211,21 @@ class FPVCameraRenderer:
         )
         # Render clean horizon/sky above the ground plane
         fpv_img[: self._horizon_y, :] = self._sky_color_bgr
+
+        if self._remap_xy is not None:
+            fpv_img = cv2.remap(
+                fpv_img,
+                self._remap_xy[0],
+                self._remap_xy[1],
+                interpolation=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(15, 15, 15),
+            )
+
+        if self._top_right_occlusion:
+            occ_w = max(8, int(round(0.06 * self._frame_size[0])))
+            occ_h = max(8, int(round(0.08 * self._frame_size[1])))
+            fpv_img[:occ_h, self._frame_size[0] - occ_w :] = (10, 10, 10)
 
         return FramePacket(
             image=fpv_img,
