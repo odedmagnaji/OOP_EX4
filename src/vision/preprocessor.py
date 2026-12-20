@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import math
+from typing import Literal
+
 import cv2
 import numpy as np
 
 from src.core.exceptions import ConfigurationError, InvalidFrameError
 from src.core.models import FramePacket
 from src.geom.perspective import PerspectiveTransformer
+
+TrackMode = Literal["light_on_dark", "dark_on_light"]
 
 
 def _validate_uint8_threshold(value: int, name: str, *, max_val: int = 255) -> int:
@@ -22,15 +27,16 @@ def _validate_uint8_threshold(value: int, name: str, *, max_val: int = 255) -> i
 class LaneImagePreprocessor:
     """Vectorized color-space and brightness preprocessor for lane-marking extraction.
 
-    Transforms an incoming FPV ``FramePacket`` into Bird's-Eye View (BEV) via a
-    ``PerspectiveTransformer`` and produces a clean binary ``uint8`` mask
-    highlighting white dashed centerlines and bright/yellow lane boundaries.
+    Supports both ``light_on_dark`` (default, white/yellow markings on dark asphalt)
+    and ``dark_on_light`` (black marker lines on white or light-pink lab mats,
+    robust to shadows, glare, and colored distractors).
     """
 
     def __init__(
         self,
         transformer: PerspectiveTransformer,
         *,
+        track_mode: TrackMode = "light_on_dark",
         white_l_min: int = 180,
         white_s_max: int = 90,
         white_v_min: int = 180,
@@ -39,28 +45,27 @@ class LaneImagePreprocessor:
         yellow_h_max: int = 38,
         yellow_s_min: int = 80,
         yellow_v_min: int = 120,
+        dark_v_max: int = 115,
+        dark_s_max: int = 120,
+        local_contrast_min: int = 28,
+        min_component_area: int = 0,
+        edge_crop_ratio: float = 0.0,
+        camera_matrix: np.ndarray | None = None,
+        dist_coeffs: np.ndarray | None = None,
         morph_kernel_size: int = 3,
     ) -> None:
-        """Initialize the preprocessor with a perspective transformer and thresholds.
-
-        Args:
-            transformer: Configured ``PerspectiveTransformer`` for FPV-to-BEV warping.
-            white_l_min: Minimum HLS lightness for white lane markings ``[0, 255]``.
-            white_s_max: Maximum HSV saturation for white lane markings ``[0, 255]``.
-            white_v_min: Minimum HSV value for white lane markings ``[0, 255]``.
-            brightness_min: Minimum grayscale brightness threshold ``[0, 255]``.
-            yellow_h_min: Minimum OpenCV HSV hue for yellow markings ``[0, 179]``.
-            yellow_h_max: Maximum OpenCV HSV hue for yellow markings ``[0, 179]``.
-            yellow_s_min: Minimum HSV saturation for yellow markings ``[0, 255]``.
-            yellow_v_min: Minimum HSV value for yellow markings ``[0, 255]``.
-            morph_kernel_size: Odd kernel size (``>= 1``) for morphological cleanup;
-                ``1`` disables morphological filtering.
-        """
+        """Initialize the preprocessor with perspective transform, polarity, and filters."""
         if not isinstance(transformer, PerspectiveTransformer):
             raise ConfigurationError(
                 "transformer must be an instance of PerspectiveTransformer."
             )
+        if track_mode not in ("light_on_dark", "dark_on_light"):
+            raise ConfigurationError(
+                f"track_mode must be 'light_on_dark' or 'dark_on_light', got {track_mode!r}."
+            )
+
         self._transformer = transformer
+        self._track_mode: TrackMode = track_mode
         self._white_l_min = _validate_uint8_threshold(white_l_min, "white_l_min")
         self._white_s_max = _validate_uint8_threshold(white_s_max, "white_s_max")
         self._white_v_min = _validate_uint8_threshold(white_v_min, "white_v_min")
@@ -77,6 +82,52 @@ class LaneImagePreprocessor:
             )
         self._yellow_s_min = _validate_uint8_threshold(yellow_s_min, "yellow_s_min")
         self._yellow_v_min = _validate_uint8_threshold(yellow_v_min, "yellow_v_min")
+
+        self._dark_v_max = _validate_uint8_threshold(dark_v_max, "dark_v_max")
+        self._dark_s_max = _validate_uint8_threshold(dark_s_max, "dark_s_max")
+        self._local_contrast_min = _validate_uint8_threshold(
+            local_contrast_min, "local_contrast_min"
+        )
+        if (
+            isinstance(min_component_area, bool)
+            or not isinstance(min_component_area, int)
+            or min_component_area < 0
+        ):
+            raise ConfigurationError(
+                f"min_component_area must be an int >= 0, got {min_component_area}."
+            )
+        self._min_component_area = min_component_area
+
+        if (
+            isinstance(edge_crop_ratio, bool)
+            or not isinstance(edge_crop_ratio, (int, float))
+            or not math.isfinite(float(edge_crop_ratio))
+            or not (0.0 <= float(edge_crop_ratio) < 0.25)
+        ):
+            raise ConfigurationError(
+                f"edge_crop_ratio must be in [0.0, 0.25), got {edge_crop_ratio}."
+            )
+        self._edge_crop_ratio = float(edge_crop_ratio)
+
+        self._camera_matrix: np.ndarray | None = None
+        self._dist_coeffs: np.ndarray | None = None
+        if (camera_matrix is None) != (dist_coeffs is None):
+            raise ConfigurationError(
+                "camera_matrix and dist_coeffs must both be provided or both be None."
+            )
+        if camera_matrix is not None and dist_coeffs is not None:
+            cam_arr = np.asarray(camera_matrix, dtype=np.float64)
+            dist_arr = np.asarray(dist_coeffs, dtype=np.float64)
+            if cam_arr.shape != (3, 3) or not np.all(np.isfinite(cam_arr)):
+                raise ConfigurationError(
+                    f"camera_matrix must be finite with shape (3, 3), got {cam_arr.shape}."
+                )
+            if dist_arr.ndim not in (1, 2) or dist_arr.size == 0 or not np.all(np.isfinite(dist_arr)):
+                raise ConfigurationError(
+                    "dist_coeffs must be a non-empty finite 1D or 2D array."
+                )
+            self._camera_matrix = cam_arr
+            self._dist_coeffs = dist_arr
 
         if (
             isinstance(morph_kernel_size, bool)
@@ -100,6 +151,11 @@ class LaneImagePreprocessor:
         """Return the ``PerspectiveTransformer`` used for BEV projection."""
         return self._transformer
 
+    @property
+    def track_mode(self) -> TrackMode:
+        """Return the configured track polarity mode."""
+        return self._track_mode
+
     def extract_mask(self, bgr_image: np.ndarray) -> np.ndarray:
         """Compute a vectorized binary lane-marking mask ``(0 or 255)`` from a BGR image.
 
@@ -118,6 +174,24 @@ class LaneImagePreprocessor:
                 "bgr_image must be a non-empty (H, W, 3) uint8 numpy.ndarray."
             )
 
+        if self._track_mode == "light_on_dark":
+            mask = self._extract_light_on_dark(bgr_image)
+        else:
+            mask = self._extract_dark_on_light(bgr_image)
+
+        if self._edge_crop_ratio > 0.0:
+            h, w = mask.shape
+            crop_x = int(round(w * self._edge_crop_ratio))
+            crop_y = int(round(h * self._edge_crop_ratio))
+            if crop_x > 0:
+                mask[:, :crop_x] = 0
+                mask[:, w - crop_x :] = 0
+            if crop_y > 0:
+                mask[:crop_y, :] = 0
+
+        return mask
+
+    def _extract_light_on_dark(self, bgr_image: np.ndarray) -> np.ndarray:
         hls = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2HLS)
         hsv = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2HSV)
         gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
@@ -144,15 +218,49 @@ class LaneImagePreprocessor:
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._morph_kernel)
         return mask
 
-    def preprocess(self, frame: FramePacket) -> np.ndarray:
-        """Warp ``frame.image`` into BEV space and return its binary lane-marking mask.
+    def _extract_dark_on_light(self, bgr_image: np.ndarray) -> np.ndarray:
+        hsv = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
+        s_channel = hsv[:, :, 1]
+        v_channel = hsv[:, :, 2]
 
-        Raises:
-            InvalidFrameError: If ``frame`` is not a ``FramePacket``.
-        """
+        # Local background reference suppresses shadows/glare on white or pink mats
+        local_bg = cv2.blur(gray, (31, 31))
+        contrast = local_bg.astype(np.int16) - gray.astype(np.int16)
+
+        low_sat = s_channel <= self._dark_s_max
+        direct_dark = (v_channel <= self._dark_v_max) & low_sat
+        contrast_dark = (
+            (contrast >= self._local_contrast_min)
+            & (v_channel <= min(255, self._dark_v_max + 35))
+            & low_sat
+        )
+
+        mask = np.where(direct_dark | contrast_dark, np.uint8(255), np.uint8(0))
+
+        if self._morph_kernel is not None:
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._morph_kernel)
+
+        if self._min_component_area > 0:
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+                mask, connectivity=8
+            )
+            if num_labels > 1:
+                areas = stats[1:, cv2.CC_STAT_AREA]
+                keep = np.zeros(num_labels, dtype=bool)
+                keep[1:] = areas >= self._min_component_area
+                mask = np.where(keep[labels], np.uint8(255), np.uint8(0))
+
+        return mask
+
+    def preprocess(self, frame: FramePacket) -> np.ndarray:
+        """Optionally undistort, warp to BEV, and return the binary lane-marking mask."""
         if not isinstance(frame, FramePacket):
             raise InvalidFrameError(
                 f"frame must be a FramePacket, got {type(frame).__name__}."
             )
-        bev_bgr = self._transformer.warp_to_bev(frame.image)
+        img = frame.image
+        if self._camera_matrix is not None and self._dist_coeffs is not None:
+            img = cv2.undistort(img, self._camera_matrix, self._dist_coeffs)
+        bev_bgr = self._transformer.warp_to_bev(img)
         return self.extract_mask(bev_bgr)

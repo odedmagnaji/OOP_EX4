@@ -37,6 +37,7 @@ class ClassicalLaneDetector(LaneDetector):
         min_lane_pixels: int = 30,
         lane_width_px: float = 160.0,
         min_lane_separation_px: int = 40,
+        use_border_fusion: bool | None = None,
     ) -> None:
         """Configure the sliding-window detector and geometry math helper.
 
@@ -78,6 +79,13 @@ class ClassicalLaneDetector(LaneDetector):
         self._min_lane_separation_px = _validate_positive_int(
             min_lane_separation_px, "min_lane_separation_px", min_val=1
         )
+        if use_border_fusion is not None and not isinstance(use_border_fusion, bool):
+            raise ConfigurationError("use_border_fusion must be a bool or None.")
+        self._use_border_fusion: bool = (
+            use_border_fusion
+            if use_border_fusion is not None
+            else (preprocessor.track_mode == "dark_on_light")
+        )
 
     def detect(self, frame: FramePacket) -> LaneGeometry:
         """Detect lane centerline geometry from ``frame`` in BEV coordinates.
@@ -105,26 +113,29 @@ class ClassicalLaneDetector(LaneDetector):
         if int(np.max(histogram)) == 0:
             histogram = np.sum(binary_bev > 0, axis=0)
 
-        left_peak_val = int(np.max(histogram[:midpoint])) if midpoint > 0 else 0
-        right_peak_val = int(np.max(histogram[midpoint:])) if midpoint < bev_w else 0
+        if self._use_border_fusion:
+            left_base, right_base = self._find_border_peaks(histogram, midpoint)
+        else:
+            left_peak_val = int(np.max(histogram[:midpoint])) if midpoint > 0 else 0
+            right_peak_val = int(np.max(histogram[midpoint:])) if midpoint < bev_w else 0
 
-        left_base = int(np.argmax(histogram[:midpoint])) if left_peak_val > 0 else None
-        right_base = (
-            int(np.argmax(histogram[midpoint:])) + midpoint
-            if right_peak_val > 0
-            else None
-        )
+            left_base = int(np.argmax(histogram[:midpoint])) if left_peak_val > 0 else None
+            right_base = (
+                int(np.argmax(histogram[midpoint:])) + midpoint
+                if right_peak_val > 0
+                else None
+            )
 
-        # If both peaks collapse onto the same central marking, treat as one line.
-        if (
-            left_base is not None
-            and right_base is not None
-            and (right_base - left_base) < self._min_lane_separation_px
-        ):
-            if right_peak_val >= left_peak_val:
-                left_base = None
-            else:
-                right_base = None
+            # If both peaks collapse onto the same central marking, treat as one line.
+            if (
+                left_base is not None
+                and right_base is not None
+                and (right_base - left_base) < self._min_lane_separation_px
+            ):
+                if right_peak_val >= left_peak_val:
+                    left_base = None
+                else:
+                    right_base = None
 
         left_pts = (
             self._sliding_window_points(nonzero_x, nonzero_y, left_base, bev_h)
@@ -170,6 +181,33 @@ class ClassicalLaneDetector(LaneDetector):
             )
         except LaneDetectionError:
             return self._empty_geometry(bev_w)
+
+    def _find_border_peaks(
+        self, histogram: np.ndarray, midpoint: int
+    ) -> tuple[int | None, int | None]:
+        """Find outermost left and right border peaks, ignoring a central dashed line."""
+        if histogram.size == 0 or int(np.max(histogram)) == 0:
+            return (None, None)
+
+        kernel = np.ones(5, dtype=np.float64) / 5.0
+        smooth = np.convolve(histogram.astype(np.float64), kernel, mode="same")
+        peak_thresh = max(2.0, 0.18 * float(np.max(smooth)))
+        active = np.flatnonzero(smooth >= peak_thresh)
+        if active.size == 0:
+            return (None, None)
+
+        # Group contiguous active x-columns into distinct line clusters
+        splits = np.where(np.diff(active) > 8)[0] + 1
+        clusters = np.split(active, splits)
+        peaks = [int(c[int(np.argmax(smooth[c]))]) for c in clusters if c.size > 0]
+        if not peaks:
+            return (None, None)
+
+        if len(peaks) >= 2 and (peaks[-1] - peaks[0]) >= self._min_lane_separation_px:
+            return (peaks[0], peaks[-1])
+
+        single = peaks[0]
+        return (single, None) if single < midpoint else (None, single)
 
     def _sliding_window_points(
         self,
