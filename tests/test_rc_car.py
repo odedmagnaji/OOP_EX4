@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import socket
 import threading
 import time
 
@@ -10,6 +11,7 @@ import cv2
 import numpy as np
 import pytest
 
+from scripts.probe_rc_car import _run_cleanup_actions, parse_args
 from src.core import (
     ActuatorConnectionError,
     ConfigurationError,
@@ -43,13 +45,49 @@ class _FakeUDPSocket:
         self.closed = True
 
 
+class _FakeVideoCapture:
+    def __init__(self) -> None:
+        self.set_calls: list[tuple[int, float]] = []
+        self.closed = False
+
+    def isOpened(self) -> bool:
+        return not self.closed
+
+    def get(self, property_id: int) -> float:
+        if property_id == cv2.CAP_PROP_FPS:
+            return 30.0
+        if property_id == cv2.CAP_PROP_FRAME_WIDTH:
+            return 64.0
+        if property_id == cv2.CAP_PROP_FRAME_HEIGHT:
+            return 48.0
+        return 0.0
+
+    def set(self, property_id: int, value: float) -> bool:
+        self.set_calls.append((property_id, value))
+        return True
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        return (False, None)
+
+    def release(self) -> None:
+        self.closed = True
+
+
 class TestTechFPVCarConfig:
     def test_default_config_is_valid_and_frozen(self) -> None:
         cfg = TechFPVCarConfig()
         assert cfg.car_ip == "172.16.11.1"
         assert cfg.control_port == 23458
+        assert cfg.rtsp_url == "rtsp://172.16.11.1/live/ch00_1"
         assert cfg.steering_center == 0x80
+        assert cfg.steering_min == 0x40
+        assert cfg.steering_max == 0xC0
+        assert cfg.invert_steering is False
         assert cfg.throttle_stop == 0x80
+        assert cfg.throttle_max_forward == 0x8A
+        assert cfg.invert_throttle is False
+        assert cfg.heartbeat_interval_sec == pytest.approx(0.05)
+        assert cfg.stop_burst_count == 10
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -87,6 +125,9 @@ class TestTechFPVPacketBuilder:
         base_before = bytes(TechFPVPacketBuilder.BASE_PACKET)
         builder = TechFPVPacketBuilder()
 
+        assert base_before == bytes.fromhex(
+            "ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99"
+        )
         pkt = builder.build(ControlCommand(wheel=75.0, speed=50.0))
         assert len(pkt) == 16
         assert TechFPVPacketBuilder.BASE_PACKET == base_before
@@ -120,6 +161,27 @@ class TestTechFPVPacketBuilder:
         assert s_min == 0x44
         assert s_max == 0xC4
 
+    def test_asymmetric_steering_trim_hits_exact_endpoints(self) -> None:
+        cfg = TechFPVCarConfig(
+            steering_min=0x22,
+            steering_center=0x91,
+            steering_max=0xD4,
+        )
+        builder = TechFPVPacketBuilder(cfg)
+        assert builder.command_to_bytes(ControlCommand(wheel=0.0, speed=0.0))[0] == 0x22
+        assert builder.command_to_bytes(ControlCommand(wheel=50.0, speed=0.0))[0] == 0x91
+        assert builder.command_to_bytes(ControlCommand(wheel=100.0, speed=0.0))[0] == 0xD4
+
+    @pytest.mark.parametrize(
+        ("steering", "throttle"),
+        [(-1, 0x80), (256, 0x80), (0x80, -1), (0x80, 256), (True, 0x80)],
+    )
+    def test_raw_packet_bytes_reject_out_of_range_or_non_integer_values(
+        self, steering: int, throttle: int
+    ) -> None:
+        with pytest.raises(ConfigurationError):
+            TechFPVPacketBuilder().build_raw(steering, throttle)
+
     def test_invert_steering_and_invert_throttle(self) -> None:
         cfg = TechFPVCarConfig(
             invert_steering=True,
@@ -138,6 +200,30 @@ class TestTechFPVPacketBuilder:
 
         with pytest.raises(InvalidControlCommandError):
             builder.command_to_bytes("bad")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("invert_throttle", [False, True])
+    def test_all_speeds_never_map_throttle_opposite_to_forward(
+        self, invert_throttle: bool
+    ) -> None:
+        cfg = TechFPVCarConfig(
+            invert_throttle=invert_throttle,
+            throttle_min_forward=0x80,
+            throttle_max_forward=0x8A if not invert_throttle else 0x76,
+        )
+        builder = TechFPVPacketBuilder(cfg)
+        throttle_values = [
+            builder.command_to_bytes(
+                ControlCommand(wheel=50.0, speed=float(speed))
+            )[1]
+            for speed in range(101)
+        ]
+        assert throttle_values[0] == cfg.throttle_stop
+        if invert_throttle:
+            assert all(value <= cfg.throttle_stop for value in throttle_values)
+            assert throttle_values == sorted(throttle_values, reverse=True)
+        else:
+            assert all(value >= cfg.throttle_stop for value in throttle_values)
+            assert throttle_values == sorted(throttle_values)
 
 
 class TestTechFPVActuator:
@@ -195,6 +281,62 @@ class TestTechFPVActuator:
             assert act.last_error is not None
         assert act.is_closed is True
         assert failing_sock.closed is False
+        assert act.last_error is not None
+
+    def test_concurrent_apply_and_close_finishes_with_stop_packets(self) -> None:
+        fake_sock = _FakeUDPSocket()
+        cfg = TechFPVCarConfig(
+            heartbeat_interval_sec=0.01,
+            stop_burst_count=3,
+            stop_burst_interval_sec=0.0,
+        )
+        actuator = TechFPVActuator(cfg, sock=fake_sock, auto_start=False)
+        started = threading.Event()
+        done = threading.Event()
+        unexpected_errors: list[Exception] = []
+
+        def apply_until_closed() -> None:
+            while not done.is_set():
+                try:
+                    actuator.apply_command(
+                        ControlCommand(wheel=55.0, speed=20.0)
+                    )
+                    started.set()
+                except ActuatorConnectionError:
+                    break
+                except Exception as exc:
+                    unexpected_errors.append(exc)
+                    break
+                time.sleep(0.001)
+
+        worker = threading.Thread(target=apply_until_closed)
+        worker.start()
+        assert started.wait(timeout=1.0)
+        actuator.close()
+        done.set()
+        worker.join(timeout=1.0)
+
+        assert not worker.is_alive()
+        assert unexpected_errors == []
+        assert actuator.is_closed is True
+        stop_packet = actuator.packet_builder.build_stop()
+        assert [packet for packet, _ in fake_sock.sent[-3:]] == [stop_packet] * 3
+
+    def test_owned_socket_is_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        fake_sock = _FakeUDPSocket()
+
+        def make_socket(family: int, socket_type: int) -> _FakeUDPSocket:
+            assert family == socket.AF_INET
+            assert socket_type == socket.SOCK_DGRAM
+            return fake_sock
+
+        monkeypatch.setattr("src.io.rc_car.socket.socket", make_socket)
+        actuator = TechFPVActuator(
+            TechFPVCarConfig(stop_burst_count=1, stop_burst_interval_sec=0.0),
+            auto_start=False,
+        )
+        actuator.close()
+        assert fake_sock.closed is True
 
 
 class TestOpenCVVideoSourceBufferSize:
@@ -218,3 +360,86 @@ class TestOpenCVVideoSourceBufferSize:
         for bad in (0, -1, True):
             with pytest.raises(ConfigurationError):
                 OpenCVVideoSource(video_path, buffer_size=bad)  # type: ignore[arg-type]
+
+    def test_none_buffer_size_does_not_change_default_capture_behavior(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        video_path = tmp_path / "fake.mp4"
+        video_path.touch()
+        captures: list[_FakeVideoCapture] = []
+
+        def make_capture(source: str | int) -> _FakeVideoCapture:
+            assert str(source) == str(video_path)
+            capture = _FakeVideoCapture()
+            captures.append(capture)
+            return capture
+
+        monkeypatch.setattr("src.io.video_source.cv2.VideoCapture", make_capture)
+
+        with OpenCVVideoSource(video_path, buffer_size=None):
+            pass
+        assert captures[0].set_calls == []
+
+        with OpenCVVideoSource(video_path, buffer_size=1):
+            pass
+        assert captures[1].set_calls == [(cv2.CAP_PROP_BUFFERSIZE, 1)]
+
+
+class TestProbeCLI:
+    def test_cli_defaults_and_explicit_hex_throttle(self) -> None:
+        defaults = parse_args([])
+        assert defaults.ip == "172.16.11.1"
+        assert defaults.port == 23458
+        assert defaults.rtsp == "rtsp://172.16.11.1/live/ch00_1"
+        assert defaults.trim == 0
+        assert defaults.max_throttle == 0x8A
+        assert parse_args(["--max-throttle", "0x89"]).max_throttle == 0x89
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            ["--trim", "64"],
+            ["--trim", "-65"],
+            ["--max-throttle", "256"],
+            ["--record-sec", "-1"],
+            ["--record-sec", "nan"],
+            ["--record-sec", "inf"],
+            ["--port", "0"],
+            ["--port", "65536"],
+            ["--ip", " "],
+            ["--rtsp", " "],
+            ["--invert-throttle"],
+        ],
+    )
+    def test_cli_rejects_invalid_calibration_arguments(
+        self, arguments: list[str]
+    ) -> None:
+        with pytest.raises(SystemExit):
+            parse_args(arguments)
+
+    def test_cleanup_attempts_remaining_resources_after_a_failure(self) -> None:
+        calls: list[str] = []
+
+        def fail_emergency_stop() -> None:
+            calls.append("stop")
+            raise OSError("simulated stop failure")
+
+        def close_actuator() -> None:
+            calls.append("actuator")
+
+        def release_writer() -> None:
+            calls.append("writer")
+
+        failures = _run_cleanup_actions(
+            [
+                ("emergency stop", fail_emergency_stop),
+                ("actuator close", close_actuator),
+                ("writer release", release_writer),
+            ]
+        )
+        assert calls == ["stop", "actuator", "writer"]
+        assert len(failures) == 1
+        assert failures[0][0] == "emergency stop"
+        assert isinstance(failures[0][1], OSError)

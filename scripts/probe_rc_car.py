@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from dataclasses import dataclass
+import math
 from pathlib import Path
 import sys
 import time
@@ -14,19 +17,108 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.core.models import ControlCommand  # noqa: E402
+from src.core.exceptions import ConfigurationError  # noqa: E402
 from src.io.rc_car import TechFPVActuator, TechFPVCarConfig  # noqa: E402
 from src.io.video_source import OpenCVVideoSource  # noqa: E402
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+@dataclass(frozen=True, slots=True)
+class ProbeOptions:
+    """Validated command-line options for the hardware probe."""
+
+    ip: str
+    port: int
+    rtsp: str
+    video_only: bool
+    save_frame: Path | None
+    record_sec: float
+    record_out: Path
+    invert_steering: bool
+    invert_throttle: bool
+    trim: int
+    max_throttle: int
+
+
+def _parse_trim(value: str) -> int:
+    """Parse a steering trim that keeps the calibrated center inside its limits."""
+    try:
+        trim = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("trim must be an integer.") from exc
+    if not -63 <= trim <= 63:
+        raise argparse.ArgumentTypeError("trim must be in [-63, 63].")
+    return trim
+
+
+def _parse_byte(value: str) -> int:
+    """Parse a decimal or prefixed integer byte value."""
+    try:
+        parsed = int(value, 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "value must be a decimal or prefixed integer."
+        ) from exc
+    if not 0 <= parsed <= 255:
+        raise argparse.ArgumentTypeError("value must be in [0, 255].")
+    return parsed
+
+
+def _parse_duration(value: str) -> float:
+    """Parse a finite, non-negative probe recording duration."""
+    try:
+        duration = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("duration must be numeric.") from exc
+    if not math.isfinite(duration) or duration < 0.0:
+        raise argparse.ArgumentTypeError("duration must be finite and >= 0.")
+    return duration
+
+
+def _parse_port(value: str) -> int:
+    """Parse a valid UDP port."""
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port must be an integer.") from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be in [1, 65535].")
+    return port
+
+
+def _parse_nonempty(value: str) -> str:
+    """Parse a non-empty endpoint string."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("value must not be empty.")
+    return value
+
+
+def _run_cleanup_actions(
+    actions: list[tuple[str, Callable[[], None]]],
+) -> tuple[tuple[str, Exception], ...]:
+    """Attempt each cleanup action and return all failures for explicit reporting."""
+    failures: list[tuple[str, Exception]] = []
+    for name, action in actions:
+        try:
+            action()
+        except Exception as exc:
+            failures.append((name, exc))
+    return tuple(failures)
+
+
+def parse_args(argv: list[str] | None = None) -> ProbeOptions:
     """Parse CLI arguments for the RC car calibration probe."""
     parser = argparse.ArgumentParser(
         description="Safe RTSP video + UDP manual probe for Tech FPV Car."
     )
-    parser.add_argument("--ip", default="172.16.11.1", help="RC car IP address.")
-    parser.add_argument("--port", type=int, default=23458, help="UDP control port.")
+    parser.add_argument(
+        "--ip", type=_parse_nonempty, default="172.16.11.1", help="RC car IP address."
+    )
+    parser.add_argument(
+        "--port", type=_parse_port, default=23458, help="UDP control port."
+    )
     parser.add_argument(
         "--rtsp",
+        type=_parse_nonempty,
         default="rtsp://172.16.11.1/live/ch00_1",
         help="RTSP live stream URL.",
     )
@@ -43,7 +135,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--record-sec",
-        type=float,
+        type=_parse_duration,
         default=0.0,
         help="Optional duration in seconds to record an MP4 sample clip.",
     )
@@ -65,24 +157,49 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--trim",
-        type=int,
+        type=_parse_trim,
         default=0,
         help="Steering center trim offset around 0x80 (e.g. -10..10).",
     )
     parser.add_argument(
         "--max-throttle",
-        type=int,
+        type=_parse_byte,
         default=0x8A,
         help="Maximum forward throttle byte (default 0x8A = 138).",
     )
-    return parser.parse_args(argv)
+    parsed = parser.parse_args(argv)
+    try:
+        TechFPVCarConfig(
+            car_ip=parsed.ip,
+            control_port=parsed.port,
+            rtsp_url=parsed.rtsp,
+            steering_center=0x80 + parsed.trim,
+            invert_steering=parsed.invert_steering,
+            throttle_max_forward=parsed.max_throttle,
+            invert_throttle=parsed.invert_throttle,
+        )
+    except ConfigurationError as exc:
+        parser.error(str(exc))
+    return ProbeOptions(
+        ip=parsed.ip,
+        port=parsed.port,
+        rtsp=parsed.rtsp,
+        video_only=parsed.video_only,
+        save_frame=parsed.save_frame,
+        record_sec=parsed.record_sec,
+        record_out=parsed.record_out,
+        invert_steering=parsed.invert_steering,
+        invert_throttle=parsed.invert_throttle,
+        trim=parsed.trim,
+        max_throttle=parsed.max_throttle,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the interactive RTSP + UDP calibration probe safely."""
     args = parse_args(argv)
 
-    center = max(0x41, min(0xBF, 0x80 + args.trim))
+    center = 0x80 + args.trim
     cfg = TechFPVCarConfig(
         car_ip=args.ip,
         control_port=args.port,
@@ -204,14 +321,24 @@ def main(argv: list[str] | None = None) -> int:
         print("\n[probe] Interrupted by user; shutting down safely.")
         return 0
     finally:
+        cleanup_actions: list[tuple[str, Callable[[], None]]] = []
         if actuator is not None:
-            actuator.emergency_stop()
-            actuator.close()
+            cleanup_actions.extend(
+                [
+                    ("actuator emergency stop", actuator.emergency_stop),
+                    ("actuator close", actuator.close),
+                ]
+            )
         if writer is not None:
-            writer.release()
+            cleanup_actions.append(("video writer release", writer.release))
         if source is not None:
-            source.close()
-        cv2.destroyAllWindows()
+            cleanup_actions.append(("camera release", source.close))
+        cleanup_actions.append(("OpenCV window cleanup", cv2.destroyAllWindows))
+        for action_name, error in _run_cleanup_actions(cleanup_actions):
+            print(
+                f"[probe] Cleanup failed ({action_name}): {error}",
+                file=sys.stderr,
+            )
 
 
 if __name__ == "__main__":

@@ -102,7 +102,7 @@ class OpenCVVideoSource(FrameSource):
             raise MediaIOError(
                 f"Failed to open video source: {self._raw_source}."
             ) from exc
-        self._closed = False
+        self._closed: bool = False
 
         try:
             if not self._cap.isOpened():

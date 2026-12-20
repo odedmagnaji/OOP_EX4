@@ -7,7 +7,7 @@ import math
 import socket
 import threading
 import time
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from src.core.exceptions import (
     ActuatorConnectionError,
@@ -39,7 +39,11 @@ def _validate_int_range(
 
 
 def _validate_finite_float(
-    value: float, name: str, *, allow_zero: bool
+    value: float,
+    name: str,
+    *,
+    allow_zero: bool,
+    max_value: float | None = None,
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigurationError(
@@ -53,6 +57,8 @@ def _validate_finite_float(
             raise ConfigurationError(f"{name} must be >= 0.0, got {numeric}.")
     elif numeric <= 0.0:
         raise ConfigurationError(f"{name} must be > 0.0, got {numeric}.")
+    if max_value is not None and numeric > max_value:
+        raise ConfigurationError(f"{name} must be <= {max_value}, got {numeric}.")
     return numeric
 
 
@@ -139,13 +145,16 @@ class TechFPVCarConfig:
                 self.heartbeat_interval_sec,
                 "heartbeat_interval_sec",
                 allow_zero=False,
+                max_value=1.0,
             ),
         )
-        if isinstance(self.stop_burst_count, bool) or not isinstance(
-            self.stop_burst_count, int
-        ) or self.stop_burst_count < 1:
+        if (
+            isinstance(self.stop_burst_count, bool)
+            or not isinstance(self.stop_burst_count, int)
+            or not 1 <= self.stop_burst_count <= 10
+        ):
             raise ConfigurationError(
-                f"stop_burst_count must be an int >= 1, got {self.stop_burst_count}."
+                f"stop_burst_count must be an int in [1, 10], got {self.stop_burst_count}."
             )
         object.__setattr__(
             self,
@@ -154,6 +163,7 @@ class TechFPVCarConfig:
                 self.stop_burst_interval_sec,
                 "stop_burst_interval_sec",
                 allow_zero=True,
+                max_value=0.5,
             ),
         )
 
@@ -161,7 +171,9 @@ class TechFPVCarConfig:
 class TechFPVPacketBuilder:
     """Builds 16-byte Tech FPV Car UDP control packets with XOR checksum."""
 
-    BASE_PACKET: bytes = bytes.fromhex("ca47d500000000006680808000008099")
+    BASE_PACKET: ClassVar[bytes] = bytes.fromhex(
+        "ca47d500000000006680808000008099"
+    )
 
     def __init__(self, config: TechFPVCarConfig | None = None) -> None:
         """Initialize the packet builder with ``config``."""
@@ -178,8 +190,12 @@ class TechFPVPacketBuilder:
 
     def build_raw(self, steering: int, throttle: int) -> bytes:
         """Build a 16-byte UDP packet for raw ``steering`` and ``throttle`` bytes."""
-        s = max(0, min(255, int(steering)))
-        t = max(0, min(255, int(throttle)))
+        s = _validate_int_range(
+            steering, "steering", min_value=0, max_value=255
+        )
+        t = _validate_int_range(
+            throttle, "throttle", min_value=0, max_value=255
+        )
         pkt = bytearray(self.BASE_PACKET)
         pkt[9] = s
         pkt[10] = t
@@ -240,7 +256,9 @@ class TechFPVActuator(VehicleActuator):
         auto_start: bool = True,
     ) -> None:
         """Initialize UDP transport, packet builder, and optional heartbeat thread."""
-        self._config = config if config is not None else TechFPVCarConfig()
+        self._config: TechFPVCarConfig = (
+            config if config is not None else TechFPVCarConfig()
+        )
         if not isinstance(self._config, TechFPVCarConfig):
             raise ConfigurationError(
                 "config must be an instance of TechFPVCarConfig."
@@ -251,20 +269,21 @@ class TechFPVActuator(VehicleActuator):
             self._config.control_port,
         )
 
-        self._owns_socket = sock is None
+        self._owns_socket: bool = sock is None
         self._sock: _DatagramSocket = (
             sock
             if sock is not None
             else socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         )
 
-        self._lock = threading.Lock()
-        self._stop_event = threading.Event()
+        self._lock: threading.Lock = threading.Lock()
+        self._stop_event: threading.Event = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
         self._current_packet: bytes = self._builder.build_stop()
         self._last_command: ControlCommand | None = None
         self._last_error: OSError | None = None
-        self._closed = False
+        self._closing: bool = False
+        self._closed: bool = False
 
         if auto_start:
             self.start()
@@ -300,9 +319,9 @@ class TechFPVActuator(VehicleActuator):
     def start(self) -> None:
         """Start the background 20 Hz UDP heartbeat thread if not already running."""
         with self._lock:
-            if self._closed:
+            if self._closed or self._closing:
                 raise ActuatorConnectionError(
-                    "Cannot start a closed TechFPVActuator."
+                    "Cannot start a closing or closed TechFPVActuator."
                 )
             if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
                 return
@@ -323,9 +342,9 @@ class TechFPVActuator(VehicleActuator):
             )
         pkt = self._builder.build(command)
         with self._lock:
-            if self._closed:
+            if self._closed or self._closing:
                 raise ActuatorConnectionError(
-                    "Cannot apply_command to a closed TechFPVActuator."
+                    "Cannot apply_command to a closing or closed TechFPVActuator."
                 )
             self._current_packet = pkt
             self._last_command = command
@@ -360,6 +379,7 @@ class TechFPVActuator(VehicleActuator):
         with self._lock:
             if self._closed:
                 return
+            self._closing = True
             thread = self._heartbeat_thread
             self._stop_event.set()
 
@@ -385,13 +405,14 @@ class TechFPVActuator(VehicleActuator):
                 ):
                     time.sleep(self._config.stop_burst_interval_sec)
 
-            self._closed = True
-            self._heartbeat_thread = None
             if self._owns_socket:
                 try:
                     self._sock.close()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._last_error = exc
+            self._closed = True
+            self._closing = False
+            self._heartbeat_thread = None
 
     def _heartbeat_loop(self) -> None:
         """Periodically re-transmit the latest UDP control packet at 20 Hz."""
