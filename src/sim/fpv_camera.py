@@ -30,6 +30,7 @@ class FPVCameraRenderer:
         far_dist_m: float = 1.25,
         half_fov_width_m: float = 0.55,
         sky_color_bgr: tuple[int, int, int] = (28, 30, 36),
+        border_color_bgr: tuple[int, int, int] = (36, 44, 38),
         barrel_k1: float = 0.0,
         top_right_occlusion: bool = False,
     ) -> None:
@@ -90,6 +91,7 @@ class FPVCameraRenderer:
         self._far_dist_m: float = float(far_dist_m)
         self._half_fov_width_m: float = float(half_fov_width_m)
         self._sky_color_bgr: tuple[int, int, int] = sky_color_bgr
+        self._border_color_bgr: tuple[int, int, int] = border_color_bgr
 
         fw, fh = float(frame_size[0]), float(frame_size[1])
         # Matches PerspectiveTransformer.from_normalized default src_norm trapezoid
@@ -130,6 +132,7 @@ class FPVCameraRenderer:
             far_dist_m=prof.far_dist_m,
             half_fov_width_m=prof.half_fov_width_m,
             sky_color_bgr=(210, 212, 216),
+            border_color_bgr=(210, 212, 216),
             barrel_k1=prof.barrel_k1 if barrel_k1 is None else barrel_k1,
             top_right_occlusion=top_right_occlusion,
         )
@@ -207,7 +210,7 @@ class FPVCameraRenderer:
             self._frame_size,
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(36, 44, 38),
+            borderValue=self._border_color_bgr,
         )
         # Render clean horizon/sky above the ground plane
         fpv_img[: self._horizon_y, :] = self._sky_color_bgr

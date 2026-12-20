@@ -26,9 +26,9 @@ class TechFPVSimProfile:
     fps: float = 20.0
     fov_deg: float = 120.0
     # --- Placeholder pending ruler measurement ---
-    near_dist_m: float = 0.05
-    far_dist_m: float = 0.36
-    half_fov_width_m: float = 0.24
+    near_dist_m: float = 0.04
+    far_dist_m: float = 0.24
+    half_fov_width_m: float = 0.16
     wheelbase_m: float = 0.08
     car_width_m: float = 0.08
     car_length_m: float = 0.14
@@ -54,16 +54,16 @@ class LabControlProfile:
     bev_size: tuple[int, int] = (240, 240)
     dst_margin_ratio: float = 0.20
     lane_width_m: float = 0.13
-    half_fov_width_m: float = 0.24
-    max_steering_rad: float = 0.72
-    max_speed_mps: float = 0.48
-    steering_tau_sec: float = 0.02
-    speed_tau_sec: float = 0.04
-    kp: float = 38.0
-    ki: float = 0.2
-    kd: float = 3.5
-    min_speed: float = 28.0
-    max_speed: float = 65.0
+    half_fov_width_m: float = 0.16
+    max_steering_rad: float = 0.96
+    max_speed_mps: float = 0.32
+    steering_tau_sec: float = 0.015
+    speed_tau_sec: float = 0.03
+    kp: float = 50.0
+    ki: float = 0.15
+    kd: float = 2.0
+    min_speed: float = 15.0
+    max_speed: float = 55.0
 
     @property
     def bev_lane_width_px(self) -> float:
@@ -103,8 +103,8 @@ def create_lab_pipeline(
         preprocessor,
         LaneMath(
             degree=2,
-            lookahead_ratio=0.72,
-            half_lane_width_px=lane_w_px * 0.55,
+            lookahead_ratio=0.78,
+            half_lane_width_px=lane_w_px * 0.85,
         ),
         window_margin_px=24,
         min_lane_pixels=18,
@@ -116,6 +116,7 @@ def create_lab_pipeline(
         kp=cfg.kp,
         ki=cfg.ki,
         kd=cfg.kd,
+        heading_weight=1.6,
         min_speed=cfg.min_speed,
         max_speed=cfg.max_speed,
         error_speed_gain=0.55,

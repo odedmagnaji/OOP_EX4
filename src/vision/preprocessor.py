@@ -262,5 +262,6 @@ class LaneImagePreprocessor:
         img = frame.image
         if self._camera_matrix is not None and self._dist_coeffs is not None:
             img = cv2.undistort(img, self._camera_matrix, self._dist_coeffs)
-        bev_bgr = self._transformer.warp_to_bev(img)
+        border_val = (255, 255, 255) if self._track_mode == "dark_on_light" else (0, 0, 0)
+        bev_bgr = self._transformer.warp_to_bev(img, border_value=border_val)
         return self.extract_mask(bev_bgr)

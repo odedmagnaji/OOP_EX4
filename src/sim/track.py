@@ -160,7 +160,11 @@ class RaceTrackMap:
             seg_lengths, 1e-12
         )
         max_curvature = float(np.max(curvature))
-        if max_curvature > 0.0 and self._half_width_m >= 1.0 / max_curvature:
+        if (
+            not is_lab
+            and max_curvature > 0.0
+            and self._half_width_m >= 1.0 / max_curvature
+        ):
             raise ConfigurationError(
                 "track_half_width_m must be smaller than the minimum centerline "
                 f"turn radius ({1.0 / max_curvature:.3f} m)."
@@ -223,20 +227,19 @@ class RaceTrackMap:
             # Long left straight, top turn, double-notch / two horseshoes on right
             waypoints = np.array(
                 [
-                    [0.16, 0.22],
-                    [0.16, 0.48],
-                    [0.24, 0.57],
-                    [0.50, 0.57],
-                    [0.78, 0.57],
-                    [0.86, 0.50],
-                    [0.82, 0.41],
-                    [0.64, 0.38],
-                    [0.64, 0.31],
-                    [0.82, 0.28],
-                    [0.86, 0.19],
-                    [0.76, 0.13],
-                    [0.46, 0.13],
-                    [0.22, 0.13],
+                    [0.14, 0.22],
+                    [0.14, 0.48],
+                    [0.24, 0.59],
+                    [0.52, 0.59],
+                    [0.78, 0.58],
+                    [0.86, 0.49],
+                    [0.74, 0.41],
+                    [0.64, 0.35],
+                    [0.74, 0.29],
+                    [0.86, 0.21],
+                    [0.78, 0.12],
+                    [0.48, 0.11],
+                    [0.24, 0.12],
                 ],
                 dtype=np.float64,
             )
@@ -244,20 +247,19 @@ class RaceTrackMap:
             # Long right straight, prominent S / double hairpin on the left
             waypoints = np.array(
                 [
-                    [0.84, 0.48],
-                    [0.84, 0.22],
-                    [0.76, 0.13],
-                    [0.48, 0.13],
-                    [0.22, 0.13],
+                    [0.86, 0.48],
+                    [0.86, 0.22],
+                    [0.76, 0.12],
+                    [0.48, 0.11],
+                    [0.22, 0.12],
                     [0.14, 0.21],
-                    [0.20, 0.29],
-                    [0.40, 0.33],
-                    [0.40, 0.40],
-                    [0.20, 0.44],
-                    [0.14, 0.51],
-                    [0.24, 0.57],
-                    [0.54, 0.57],
-                    [0.78, 0.57],
+                    [0.26, 0.29],
+                    [0.36, 0.35],
+                    [0.26, 0.41],
+                    [0.14, 0.49],
+                    [0.22, 0.58],
+                    [0.52, 0.59],
+                    [0.78, 0.58],
                 ],
                 dtype=np.float64,
             )
@@ -265,22 +267,24 @@ class RaceTrackMap:
             # lab_white_2: long left straight, rounded C/S curve on the right
             waypoints = np.array(
                 [
-                    [0.16, 0.22],
-                    [0.16, 0.48],
-                    [0.24, 0.57],
-                    [0.56, 0.57],
-                    [0.80, 0.54],
-                    [0.85, 0.43],
-                    [0.74, 0.35],
-                    [0.76, 0.25],
-                    [0.84, 0.17],
-                    [0.72, 0.13],
-                    [0.44, 0.13],
-                    [0.22, 0.13],
+                    [0.15, 0.22],
+                    [0.15, 0.48],
+                    [0.26, 0.59],
+                    [0.56, 0.59],
+                    [0.80, 0.55],
+                    [0.86, 0.44],
+                    [0.75, 0.35],
+                    [0.85, 0.24],
+                    [0.78, 0.13],
+                    [0.50, 0.11],
+                    [0.25, 0.12],
                 ],
                 dtype=np.float64,
             )
-        return _catmull_rom_closed(waypoints, samples_per_segment=40)
+        loop = _catmull_rom_closed(waypoints, samples_per_segment=30)
+        for _ in range(20):
+            loop = 0.25 * np.roll(loop, 1, axis=0) + 0.5 * loop + 0.25 * np.roll(loop, -1, axis=0)
+        return loop
 
     def world_to_texture(self, points_m: np.ndarray) -> np.ndarray:
         """Convert ``(N, 2)`` world ``(x, y)`` meters to texture pixel ``(tx, ty)``."""

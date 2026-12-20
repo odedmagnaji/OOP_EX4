@@ -181,11 +181,21 @@ class PerspectiveTransformer:
         """Copy of the 3x3 BEV-to-FPV homography matrix."""
         return self._inv_matrix.copy()
 
-    def warp_to_bev(self, image: np.ndarray) -> np.ndarray:
+    def warp_to_bev(
+        self,
+        image: np.ndarray,
+        *,
+        border_value: tuple[int, int, int] = (0, 0, 0),
+    ) -> np.ndarray:
         """Project an FPV image into Bird's-Eye View space."""
         img = _validate_warp_image(image, "image")
         return cv2.warpPerspective(
-            img, self._matrix, self._bev_size, flags=cv2.INTER_LINEAR
+            img,
+            self._matrix,
+            self._bev_size,
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=border_value,
         )
 
     def warp_to_fpv(
