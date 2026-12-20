@@ -453,21 +453,33 @@ class RaceTrackMap:
         n_vec = self._right_normals[0]
         t_vec = self._tangents[0]
         num_checks = 6
+        lat_edges = np.linspace(
+            -self._half_width_m * 0.8,
+            self._half_width_m * 0.8,
+            num_checks + 1,
+        )
         check_step = (2.0 * self._half_width_m * 0.8) / num_checks
         for row in range(2):
+            lon_start = (row - 1) * check_step
+            lon_end = row * check_step
             for col in range(num_checks):
                 if (row + col) % 2 == 0:
-                    lat = -self._half_width_m * 0.8 + (col + 0.5) * check_step
-                    lon = (row - 0.5) * check_step
-                    world_pt = p_center + lat * n_vec + lon * t_vec
-                    px_pt = self.world_to_texture(world_pt[None, :])[0]
-                    r_px = max(2, int(round(0.4 * check_step * self._ppm)))
-                    cv2.circle(
-                        tex,
-                        (int(round(px_pt[0])), int(round(px_pt[1]))),
-                        r_px,
-                        (25, 25, 25),
-                        thickness=-1,
+                    lat_start = float(lat_edges[col])
+                    lat_end = float(lat_edges[col + 1])
+                    world_cell = np.array(
+                        [
+                            p_center + lat_start * n_vec + lon_start * t_vec,
+                            p_center + lat_end * n_vec + lon_start * t_vec,
+                            p_center + lat_end * n_vec + lon_end * t_vec,
+                            p_center + lat_start * n_vec + lon_end * t_vec,
+                        ],
+                        dtype=np.float64,
+                    )
+                    cell_px = np.round(self.world_to_texture(world_cell)).astype(
+                        np.int32
+                    )
+                    cv2.fillConvexPoly(
+                        tex, cell_px, (25, 25, 25), lineType=cv2.LINE_AA
                     )
 
         if self._distractors:

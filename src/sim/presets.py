@@ -15,24 +15,22 @@ from src.vision.preprocessor import LaneImagePreprocessor
 
 @dataclass(frozen=True, slots=True)
 class TechFPVSimProfile:
-    """Centralized simulation profile matching the real Tech FPV Car camera.
-
-    Physical dimensions marked ``placeholder pending ruler measurement`` are
-    initial estimates and should be updated once measured on the hardware.
-    """
+    """Simulation profile with measured car dimensions and approximate optics."""
 
     frame_width: int = 1280
     frame_height: int = 720
     fps: float = 20.0
+    # Approximate optical and projection parameters pending physical calibration.
     fov_deg: float = 120.0
-    # --- Placeholder pending ruler measurement ---
     near_dist_m: float = 0.04
     far_dist_m: float = 0.24
     half_fov_width_m: float = 0.16
-    wheelbase_m: float = 0.08
-    car_width_m: float = 0.08
-    car_length_m: float = 0.14
-    camera_height_m: float = 0.06
+    # Measured physical dimensions converted from millimeters to meters.
+    wheelbase_m: float = 0.04
+    car_width_m: float = 0.03
+    car_length_m: float = 0.07
+    camera_height_m: float = 0.04
+    # Approximate camera/lens values pending calibration against physical hardware.
     camera_pitch_deg: float = 18.0
     barrel_k1: float = 0.0
 

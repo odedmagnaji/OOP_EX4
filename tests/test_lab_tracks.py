@@ -374,15 +374,17 @@ class TestLabTrackPresetsAndTechFPVProfile:
         assert profile.frame_size == (1280, 720)
         assert profile.fps == pytest.approx(20.0)
         assert profile.dt_sec == pytest.approx(0.05)
-        assert profile.wheelbase_m == pytest.approx(0.08)
-        assert profile.camera_height_m == pytest.approx(0.06)
+        assert profile.wheelbase_m == pytest.approx(0.04)
+        assert profile.car_length_m == pytest.approx(0.07)
+        assert profile.car_width_m == pytest.approx(0.03)
+        assert profile.camera_height_m == pytest.approx(0.04)
         assert profile.camera_pitch_deg == pytest.approx(18.0)
         assert LabControlProfile().lane_width_m == pytest.approx(0.13)
 
         out_dir = Path("outputs")
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        for preset in ("lab_pink", "lab_white_2"):
+        for preset in ("lab_pink", "lab_white_1", "lab_white_2"):
             track = RaceTrackMap(track_preset=preset, distractors=True)  # type: ignore[arg-type]
             camera = FPVCameraRenderer.from_tech_fpv(
                 track, profile=profile, top_right_occlusion=True
@@ -400,9 +402,10 @@ class TestLabTrackPresetsAndTechFPVProfile:
             assert cv2.imwrite(str(out_dir / f"stage5_75_{preset}_top.png"), track.texture)
             assert cv2.imwrite(str(out_dir / f"stage5_75_{preset}_fpv.png"), overlay)
 
-    def test_closed_loop_autonomous_drive_on_lab_white_2(self) -> None:
+    @pytest.mark.parametrize("preset", ["lab_pink", "lab_white_1", "lab_white_2"])
+    def test_closed_loop_autonomous_drive_on_lab_tracks(self, preset: str) -> None:
         profile = TechFPVSimProfile()
-        track = RaceTrackMap(track_preset="lab_white_2", distractors=True)
+        track = RaceTrackMap(track_preset=preset, distractors=True)  # type: ignore[arg-type]
         # Use 320x240 with exact TechFPV 120-deg FOV geometry for fast CI execution
         camera = FPVCameraRenderer.from_tech_fpv(
             track, profile=profile, frame_size=(320, 240)
@@ -425,9 +428,9 @@ class TestLabTrackPresetsAndTechFPVProfile:
         )
         metrics, preview = runner.run(preview_frame_index=30)
 
-        assert metrics.laps_completed >= 1
+        assert metrics.laps_completed == 1
         assert metrics.elapsed_sec < 25.0
-        # At least 92% of frames strictly inside the narrow 0.13 m lab lane
-        assert metrics.off_track_frames <= int(0.08 * metrics.total_frames)
+        assert metrics.off_track_frames == 0
         assert metrics.mean_abs_lateral_offset < 0.35
+        assert len(metrics.lap_times_sec) == 1
         assert preview is not None
