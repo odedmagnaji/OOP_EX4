@@ -39,6 +39,7 @@ class ClassicalLaneDetector(LaneDetector):
         lane_width_px: float = 160.0,
         min_lane_separation_px: int = 40,
         use_border_fusion: bool | None = None,
+        far_field_crop_ratio: float = 0.0,
     ) -> None:
         """Configure the sliding-window detector and geometry math helper.
 
@@ -52,6 +53,8 @@ class ClassicalLaneDetector(LaneDetector):
             lane_width_px: Nominal BEV lane width in pixels for single-line extrapolation.
             min_lane_separation_px: Minimum horizontal distance between left and right
                 histogram peaks to treat them as distinct lane boundaries.
+            far_field_crop_ratio: Fraction of distant BEV rows to exclude when border
+                fusion is active, preventing nearby track segments from merging.
         """
         if not isinstance(preprocessor, LaneImagePreprocessor):
             raise ConfigurationError(
@@ -87,6 +90,17 @@ class ClassicalLaneDetector(LaneDetector):
             if use_border_fusion is not None
             else (preprocessor.track_mode == "dark_on_light")
         )
+        if (
+            isinstance(far_field_crop_ratio, bool)
+            or not isinstance(far_field_crop_ratio, (int, float))
+            or not np.isfinite(far_field_crop_ratio)
+            or not 0.0 <= far_field_crop_ratio < 1.0
+        ):
+            raise ConfigurationError(
+                "far_field_crop_ratio must be finite and in [0.0, 1.0), "
+                f"got {far_field_crop_ratio}."
+            )
+        self._far_field_crop_ratio: float = float(far_field_crop_ratio)
 
     def detect(self, frame: FramePacket) -> LaneGeometry:
         """Detect lane centerline geometry from ``frame`` in BEV coordinates.
@@ -103,9 +117,12 @@ class ClassicalLaneDetector(LaneDetector):
             )
 
         binary_bev = self._preprocessor.preprocess(frame)
-        if self._use_border_fusion:
-            binary_bev = self._remove_short_components(binary_bev)
         bev_h, bev_w = binary_bev.shape
+        if self._use_border_fusion:
+            crop_rows = int(round(bev_h * self._far_field_crop_ratio))
+            if crop_rows > 0:
+                binary_bev[:crop_rows, :] = 0
+            binary_bev = self._remove_short_components(binary_bev)
         nonzero_y, nonzero_x = np.nonzero(binary_bev)
 
         if nonzero_x.size < self._min_lane_pixels:
@@ -162,8 +179,15 @@ class ClassicalLaneDetector(LaneDetector):
         if left_coeffs is None and right_coeffs is None:
             return self._empty_geometry(bev_w)
 
-        y_min = float(np.min(nonzero_y))
-        y_max = float(np.max(nonzero_y))
+        supported_y = (
+            np.concatenate(
+                [points[:, 1] for points in (left_pts, right_pts) if points.size]
+            )
+            if self._use_border_fusion
+            else nonzero_y
+        )
+        y_min = float(np.min(supported_y))
+        y_max = float(np.max(supported_y))
         if abs(y_max - y_min) <= 1e-6:
             return self._empty_geometry(bev_w)
 
@@ -176,7 +200,12 @@ class ClassicalLaneDetector(LaneDetector):
                 lane_width_px=self._lane_width_px,
             )
             confidence = self._compute_confidence(
-                left_pts, right_pts, is_extrapolated, bev_h
+                left_pts,
+                right_pts,
+                left_coeffs,
+                right_coeffs,
+                is_extrapolated,
+                bev_h,
             )
             return self._lane_math.analyze_centerline(
                 center_pts,
@@ -217,17 +246,47 @@ class ClassicalLaneDetector(LaneDetector):
         if active.size == 0:
             return (None, None)
 
-        # Group contiguous active x-columns into distinct line clusters
-        splits = np.where(np.diff(active) > 8)[0] + 1
-        clusters = np.split(active, splits)
-        peaks = [int(c[int(np.argmax(smooth[c]))]) for c in clusters if c.size > 0]
+        local_maxima = np.flatnonzero(
+            (smooth[1:-1] >= smooth[:-2])
+            & (smooth[1:-1] >= smooth[2:])
+            & (smooth[1:-1] >= peak_thresh)
+        ) + 1
+        if smooth[0] >= smooth[1] and smooth[0] >= peak_thresh:
+            local_maxima = np.insert(local_maxima, 0, 0)
+        if smooth[-1] >= smooth[-2] and smooth[-1] >= peak_thresh:
+            local_maxima = np.append(local_maxima, smooth.size - 1)
+        if local_maxima.size == 0:
+            local_maxima = np.array([int(np.argmax(smooth))], dtype=np.int64)
+
+        splits = np.where(np.diff(local_maxima) > 4)[0] + 1
+        clusters = np.split(local_maxima, splits)
+        peaks = [
+            int(c[int(np.argmax(smooth[c]))]) for c in clusters if c.size > 0
+        ]
         if not peaks:
             return (None, None)
 
-        if len(peaks) >= 2 and (peaks[-1] - peaks[0]) >= self._min_lane_separation_px:
-            return (peaks[0], peaks[-1])
+        candidate_pairs = [
+            (left, right)
+            for index, left in enumerate(peaks)
+            for right in peaks[index + 1 :]
+            if right - left >= self._min_lane_separation_px
+        ]
+        if candidate_pairs:
+            best_pair = min(
+                candidate_pairs,
+                key=lambda pair: (
+                    abs((pair[1] - pair[0]) - self._lane_width_px)
+                    + 0.08 * abs((pair[0] + pair[1]) / 2.0 - midpoint)
+                ),
+            )
+            width_error = abs(
+                (best_pair[1] - best_pair[0]) - self._lane_width_px
+            )
+            if width_error <= max(8.0, 0.35 * self._lane_width_px):
+                return best_pair
 
-        single = peaks[0]
+        single = max(peaks, key=lambda peak: smooth[peak])
         return (single, None) if single < midpoint else (None, single)
 
     def _sliding_window_points(
@@ -259,6 +318,8 @@ class ClassicalLaneDetector(LaneDetector):
                 selected_indices.append(good_inds)
                 if good_inds.size >= self._min_pixels_recenter:
                     current_x = int(np.mean(nonzero_x[good_inds]))
+            elif self._use_border_fusion:
+                break
 
         if not selected_indices:
             return np.empty((0, 2), dtype=np.float64)
@@ -281,6 +342,8 @@ class ClassicalLaneDetector(LaneDetector):
         self,
         left_pts: np.ndarray,
         right_pts: np.ndarray,
+        left_coeffs: np.ndarray | None,
+        right_coeffs: np.ndarray | None,
         is_extrapolated: bool,
         bev_height: int,
     ) -> float:
@@ -295,7 +358,50 @@ class ClassicalLaneDetector(LaneDetector):
         base_conf = 0.5 * pixel_score + 0.5 * span_score
         if is_extrapolated:
             base_conf *= 0.75
+        if self._use_border_fusion:
+            base_conf *= self._fit_quality(
+                left_pts, right_pts, left_coeffs, right_coeffs
+            )
         return float(np.clip(max(0.2, base_conf), 0.0, 1.0))
+
+    def _fit_quality(
+        self,
+        left_pts: np.ndarray,
+        right_pts: np.ndarray,
+        left_coeffs: np.ndarray | None,
+        right_coeffs: np.ndarray | None,
+    ) -> float:
+        """Reduce confidence for poor boundary fits or implausible lane widths."""
+        quality = 1.0
+        residual_scale = max(2.0, 0.12 * self._lane_width_px)
+        fitted: list[tuple[np.ndarray, np.ndarray]] = []
+        for points, coeffs in (
+            (left_pts, left_coeffs),
+            (right_pts, right_coeffs),
+        ):
+            if points.size == 0 or coeffs is None:
+                continue
+            residual = points[:, 0] - np.polyval(coeffs, points[:, 1])
+            rmse = float(np.sqrt(np.mean(np.square(residual))))
+            quality *= 1.0 / (1.0 + (rmse / residual_scale) ** 2)
+            fitted.append((points, coeffs))
+
+        if len(fitted) == 2:
+            lower_y = max(float(np.min(fitted[0][0][:, 1])), float(np.min(fitted[1][0][:, 1])))
+            upper_y = min(float(np.max(fitted[0][0][:, 1])), float(np.max(fitted[1][0][:, 1])))
+            if upper_y > lower_y:
+                sample_y = np.linspace(lower_y, upper_y, 12, dtype=np.float64)
+                lane_widths = np.polyval(fitted[1][1], sample_y) - np.polyval(
+                    fitted[0][1], sample_y
+                )
+                if np.any(lane_widths <= 0.0):
+                    return 0.0
+                width_error = float(
+                    np.median(np.abs(lane_widths - self._lane_width_px))
+                    / self._lane_width_px
+                )
+                quality *= 1.0 / (1.0 + (width_error / 0.25) ** 2)
+        return quality
 
     @staticmethod
     def _empty_geometry(bev_width: int) -> LaneGeometry:

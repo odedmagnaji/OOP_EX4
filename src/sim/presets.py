@@ -57,6 +57,8 @@ class LabControlProfile:
     max_speed_mps: float = 0.32
     steering_tau_sec: float = 0.015
     speed_tau_sec: float = 0.03
+    # Exclude overlapping return lanes from the distant hairpin camera view.
+    far_field_crop_ratio: float = 0.78
     kp: float = 50.0
     ki: float = 0.15
     kd: float = 2.0
@@ -104,11 +106,12 @@ def create_lab_pipeline(
             lookahead_ratio=0.78,
             half_lane_width_px=lane_w_px * 0.85,
         ),
-        window_margin_px=24,
+        window_margin_px=max(8, int(round(lane_w_px * 0.2))),
         min_lane_pixels=18,
         lane_width_px=lane_w_px,
         min_lane_separation_px=max(16, int(round(lane_w_px * 0.45))),
         use_border_fusion=True,
+        far_field_crop_ratio=cfg.far_field_crop_ratio,
     )
     controller = PIDLaneController(
         kp=cfg.kp,

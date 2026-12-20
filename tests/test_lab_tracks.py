@@ -37,6 +37,81 @@ def _segments_intersect(
     return (d1 * d2 < 0.0) and (d3 * d4 < 0.0)
 
 
+def _tightest_curve_pose(track: RaceTrackMap) -> tuple[int, np.ndarray, float]:
+    """Return the sampled centerline pose with the highest discrete curvature."""
+    points = track.centerline_points_m
+    segments = np.roll(points, -1, axis=0) - points
+    next_segments = np.roll(segments, -1, axis=0)
+    cross = (
+        segments[:, 0] * next_segments[:, 1]
+        - segments[:, 1] * next_segments[:, 0]
+    )
+    dot = np.einsum("ij,ij->i", segments, next_segments)
+    curvature = np.abs(np.arctan2(cross, dot)) / np.maximum(
+        np.linalg.norm(segments, axis=1), 1e-12
+    )
+    index = int(np.argmax(curvature))
+    heading = float(np.arctan2(segments[index, 1], segments[index, 0]))
+    return index, points[index], heading
+
+
+def _project_forward_centerline_to_bev(
+    track: RaceTrackMap,
+    profile: TechFPVSimProfile,
+    pose_index: int,
+    frame_size: tuple[int, int],
+    transformer: PerspectiveTransformer,
+    far_field_crop_ratio: float,
+) -> np.ndarray:
+    """Project visible forward centerline samples through the simulated camera."""
+    points = track.centerline_points_m
+    segments = np.roll(points, -1, axis=0) - points
+    pose = points[pose_index]
+    heading = float(np.arctan2(segments[pose_index, 1], segments[pose_index, 0]))
+    forward = np.array([np.cos(heading), np.sin(heading)], dtype=np.float64)
+    right = np.array([np.sin(heading), -np.cos(heading)], dtype=np.float64)
+    world_quad = np.vstack(
+        [
+            pose + profile.near_dist_m * forward - profile.half_fov_width_m * right,
+            pose + profile.near_dist_m * forward + profile.half_fov_width_m * right,
+            pose + profile.far_dist_m * forward + profile.half_fov_width_m * right,
+            pose + profile.far_dist_m * forward - profile.half_fov_width_m * right,
+        ]
+    )
+    width, height = frame_size
+    fpv_quad = np.array(
+        [
+            [0.10 * width, 0.95 * height],
+            [0.90 * width, 0.95 * height],
+            [0.68 * width, 0.55 * height],
+            [0.32 * width, 0.55 * height],
+        ],
+        dtype=np.float32,
+    )
+    tex_quad = track.world_to_texture(world_quad).astype(np.float32)
+    homography = cv2.getPerspectiveTransform(tex_quad, fpv_quad)
+    indices = (pose_index + np.arange(points.shape[0])) % points.shape[0]
+    arc_lengths = np.cumsum(
+        np.linalg.norm(segments[indices], axis=1)
+    )
+    forward_points = points[indices[arc_lengths <= profile.far_dist_m]]
+    if forward_points.size == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    texture_points = track.world_to_texture(forward_points).astype(
+        np.float32
+    ).reshape(-1, 1, 2)
+    fpv_points = cv2.perspectiveTransform(texture_points, homography).reshape(-1, 2)
+    bev_points = transformer.points_to_bev(fpv_points)
+    min_y = int(round(transformer.bev_size[1] * far_field_crop_ratio))
+    visible = (
+        (bev_points[:, 0] >= 0.20 * transformer.bev_size[0])
+        & (bev_points[:, 0] <= 0.80 * transformer.bev_size[0])
+        & (bev_points[:, 1] >= min_y)
+        & (bev_points[:, 1] <= transformer.bev_size[1] - 1)
+    )
+    return bev_points[visible]
+
+
 class TestDarkOnLightVision:
     @pytest.mark.parametrize("bg_bgr", [(242, 242, 240), (195, 175, 232)])
     def test_dark_on_light_rejects_blue_sign_glare_and_smudges(
@@ -109,6 +184,86 @@ class TestDarkOnLightVision:
         assert geom.confidence > 0.5
         assert geom.is_extrapolated is False
         assert geom.lateral_offset == pytest.approx(0.25, abs=0.10)
+
+    def test_border_peak_pair_prefers_nominal_width_over_outer_border(self) -> None:
+        identity = np.array(
+            [[0.0, 0.0], [239.0, 0.0], [239.0, 239.0], [0.0, 239.0]],
+            dtype=np.float32,
+        )
+        transformer = PerspectiveTransformer(identity, identity, (240, 240))
+        image = np.full((240, 240, 3), (240, 240, 240), dtype=np.uint8)
+        for x in (80, 140, 180):
+            cv2.line(image, (x, 0), (x, 239), (18, 18, 18), thickness=5)
+
+        detector = ClassicalLaneDetector(
+            LaneImagePreprocessor(
+                transformer, track_mode="dark_on_light", edge_crop_ratio=0.0
+            ),
+            LaneMath(degree=2, lookahead_ratio=0.78, half_lane_width_px=30.0),
+            window_margin_px=12,
+            min_lane_pixels=18,
+            lane_width_px=60.0,
+            min_lane_separation_px=27,
+            use_border_fusion=True,
+        )
+        geometry = detector.detect(
+            FramePacket(image=image, frame_index=0, timestamp_sec=0.0)
+        )
+
+        assert geometry.confidence > 0.8
+        assert geometry.lateral_offset == pytest.approx(-1.0 / 3.0, abs=0.08)
+
+    def test_border_fit_quality_penalizes_inconsistent_boundaries(self) -> None:
+        identity = np.array(
+            [[0.0, 0.0], [239.0, 0.0], [239.0, 239.0], [0.0, 239.0]],
+            dtype=np.float32,
+        )
+        transformer = PerspectiveTransformer(identity, identity, (240, 240))
+        detector = ClassicalLaneDetector(
+            LaneImagePreprocessor(transformer, track_mode="dark_on_light"),
+            LaneMath(degree=2, half_lane_width_px=30.0),
+            min_lane_pixels=18,
+            lane_width_px=60.0,
+            use_border_fusion=True,
+        )
+        ys = np.linspace(0.0, 239.0, 120, dtype=np.float64)
+        clean_left = np.column_stack((np.full_like(ys, 80.0), ys))
+        clean_right = np.column_stack((np.full_like(ys, 140.0), ys))
+        noisy_shift = 12.0 * np.sin(2.0 * np.pi * ys / 239.0)
+        noisy_left = np.column_stack((80.0 + noisy_shift, ys))
+        noisy_right = np.column_stack((140.0 + noisy_shift, ys))
+
+        clean_confidence = detector._compute_confidence(
+            clean_left,
+            clean_right,
+            LaneMath.fit_polynomial(clean_left),
+            LaneMath.fit_polynomial(clean_right),
+            False,
+            240,
+        )
+        noisy_confidence = detector._compute_confidence(
+            noisy_left,
+            noisy_right,
+            LaneMath.fit_polynomial(noisy_left),
+            LaneMath.fit_polynomial(noisy_right),
+            False,
+            240,
+        )
+
+        assert noisy_confidence < clean_confidence * 0.5
+
+    @pytest.mark.parametrize("far_field_crop_ratio", [-0.01, 1.0, float("nan"), True])
+    def test_far_field_crop_ratio_rejects_invalid_values(
+        self, far_field_crop_ratio: float
+    ) -> None:
+        transformer = PerspectiveTransformer.from_normalized(320, 240)
+        preprocessor = LaneImagePreprocessor(
+            transformer, track_mode="dark_on_light"
+        )
+        with pytest.raises(ConfigurationError):
+            ClassicalLaneDetector(
+                preprocessor, far_field_crop_ratio=far_field_crop_ratio
+            )
 
     def test_dark_mode_default_is_unchanged(self) -> None:
         transformer = PerspectiveTransformer.from_normalized(320, 240)
@@ -333,18 +488,20 @@ class TestLabTrackPresetsAndTechFPVProfile:
 
         pts = track.centerline_points_m
         hw = track.track_half_width_m
+        assert hw == pytest.approx(0.065)
         assert np.all(pts[:, 0] >= hw) and np.all(pts[:, 0] <= 1.00 - hw)
         assert np.all(pts[:, 1] >= hw) and np.all(pts[:, 1] <= 0.70 - hw)
         assert np.linalg.norm(pts[0] - pts[-1]) < 0.01
 
         delta = np.roll(pts, -1, axis=0) - pts
+        assert np.all(np.linalg.norm(delta, axis=1) > 1e-6)
         next_delta = np.roll(delta, -1, axis=0)
         turn_cross = delta[:, 0] * next_delta[:, 1] - delta[:, 1] * next_delta[:, 0]
         turn_dot = np.einsum("ij,ij->i", delta, next_delta)
         radius = np.linalg.norm(delta, axis=1) / np.maximum(
             np.abs(np.arctan2(turn_cross, turn_dot)), 1e-12
         )
-        assert float(np.min(radius)) > hw + 0.01
+        assert float(np.min(radius)) > hw + 0.015
 
         tangents = delta / np.maximum(
             np.linalg.norm(delta, axis=1)[:, None], 1e-12
@@ -359,7 +516,7 @@ class TestLabTrackPresetsAndTechFPVProfile:
             assert np.all(border[:, 1] > 0.0) and np.all(border[:, 1] < 0.70)
 
         for loop in (pts, *borders):
-            sub = loop[::8]
+            sub = loop[::4]
             n = sub.shape[0]
             for i in range(n):
                 a1, a2 = sub[i], sub[(i + 1) % n]
@@ -368,6 +525,36 @@ class TestLabTrackPresetsAndTechFPVProfile:
                         continue
                     b1, b2 = sub[j], sub[(j + 1) % n]
                     assert not _segments_intersect(a1, a2, b1, b2)
+
+    def test_lab_track_shapes_are_distinct_and_not_convex_ellipses(self) -> None:
+        tracks = [
+            RaceTrackMap(track_preset=preset)
+            for preset in ("lab_pink", "lab_white_1", "lab_white_2")
+        ]
+        signatures: list[np.ndarray] = []
+        for track in tracks:
+            points = track.centerline_points_m
+            segments = np.roll(points, -1, axis=0) - points
+            next_segments = np.roll(segments, -1, axis=0)
+            turn_cross = (
+                segments[:, 0] * next_segments[:, 1]
+                - segments[:, 1] * next_segments[:, 0]
+            )
+
+            assert np.any(turn_cross > 1e-10)
+            assert np.any(turn_cross < -1e-10)
+            signatures.append(
+                np.concatenate(
+                    (
+                        np.quantile(points[:, 0], [0.1, 0.5, 0.9]),
+                        np.quantile(points[:, 1], [0.1, 0.5, 0.9]),
+                    )
+                )
+            )
+
+        for left_index, left_signature in enumerate(signatures):
+            for right_signature in signatures[left_index + 1 :]:
+                assert np.linalg.norm(left_signature - right_signature) > 0.1
 
     def test_tech_fpv_profile_1280x720_at_20fps_renders_and_saves_previews(self) -> None:
         profile = TechFPVSimProfile()
@@ -386,21 +573,96 @@ class TestLabTrackPresetsAndTechFPVProfile:
 
         for preset in ("lab_pink", "lab_white_1", "lab_white_2"):
             track = RaceTrackMap(track_preset=preset, distractors=True)  # type: ignore[arg-type]
+            assert track.texture.shape == (560, 800, 3)
             camera = FPVCameraRenderer.from_tech_fpv(
                 track, profile=profile, top_right_occlusion=True
             )
             assert camera.frame_size == profile.frame_size
-            start = track.start_pose()
-            pkt = camera.render_frame(start.x, start.y, start.heading_rad)
+            curve_index, curve_pose, curve_heading = _tightest_curve_pose(track)
+            pkt = camera.render_frame(
+                float(curve_pose[0]),
+                float(curve_pose[1]),
+                curve_heading,
+                frame_index=curve_index,
+                timestamp_sec=curve_index / profile.fps,
+            )
             assert pkt.shape == (720, 1280, 3)
 
-            _, detector, controller, renderer, _ = create_lab_pipeline((1280, 720))
-            lane = detector.detect(pkt)
-            cmd = controller.compute_command(lane, 0, 0.0)
-            overlay = renderer.render(pkt, lane, cmd)
+            transformer, detector, controller, renderer, _ = create_lab_pipeline(
+                (1280, 720)
+            )
+            start = track.start_pose()
+            straight_frame = camera.render_frame(start.x, start.y, start.heading_rad)
+            straight_lane = detector.detect(straight_frame)
+            assert abs(straight_lane.lateral_offset) < 0.05
+            assert straight_lane.confidence > 0.5
+            straight_truth = _project_forward_centerline_to_bev(
+                track,
+                profile,
+                0,
+                profile.frame_size,
+                transformer,
+                far_field_crop_ratio=LabControlProfile().far_field_crop_ratio,
+            )
+            straight_supported = straight_truth[
+                (
+                    straight_truth[:, 1]
+                    >= float(np.min(straight_lane.centerline_points[:, 1]))
+                )
+                & (
+                    straight_truth[:, 1]
+                    <= float(np.max(straight_lane.centerline_points[:, 1]))
+                )
+            ]
+            straight_fit = straight_lane.centerline_points[
+                np.argsort(straight_lane.centerline_points[:, 1])
+            ]
+            straight_error = np.abs(
+                np.interp(
+                    straight_supported[:, 1],
+                    straight_fit[:, 1],
+                    straight_fit[:, 0],
+                )
+                - straight_supported[:, 0]
+            )
+            assert len(straight_supported) > 5
+            assert float(np.mean(straight_error)) < 10.0
 
-            assert cv2.imwrite(str(out_dir / f"stage5_75_{preset}_top.png"), track.texture)
-            assert cv2.imwrite(str(out_dir / f"stage5_75_{preset}_fpv.png"), overlay)
+            lane = detector.detect(pkt)
+            cmd = controller.compute_command(
+                lane, pkt.frame_index, pkt.timestamp_sec
+            )
+            overlay = renderer.render(pkt, lane, cmd)
+            assert lane.centerline_points.shape[0] >= 2
+            truth = _project_forward_centerline_to_bev(
+                track,
+                profile,
+                curve_index,
+                profile.frame_size,
+                transformer,
+                far_field_crop_ratio=LabControlProfile().far_field_crop_ratio,
+            )
+            supported = truth[
+                (truth[:, 1] >= float(np.min(lane.centerline_points[:, 1])))
+                & (truth[:, 1] <= float(np.max(lane.centerline_points[:, 1])))
+            ]
+            fitted = lane.centerline_points[np.argsort(lane.centerline_points[:, 1])]
+            projected_x = np.interp(supported[:, 1], fitted[:, 1], fitted[:, 0])
+            fit_error_px = np.abs(projected_x - supported[:, 0])
+
+            assert len(supported) > 5
+            assert float(np.mean(fit_error_px)) < 10.0
+            assert float(np.quantile(fit_error_px, 0.9)) < 15.0
+            assert 0.0 < lane.confidence < 0.9
+            assert np.count_nonzero(
+                np.all(overlay == renderer.YELLOW_BGR, axis=2)
+            ) > 20
+            assert cv2.imwrite(
+                str(out_dir / f"stage5_75_{preset}_top.png"), track.texture
+            )
+            assert cv2.imwrite(
+                str(out_dir / f"stage5_75_{preset}_fpv.png"), overlay
+            )
 
     @pytest.mark.parametrize("preset", ["lab_pink", "lab_white_1", "lab_white_2"])
     def test_closed_loop_autonomous_drive_on_lab_tracks(self, preset: str) -> None:
@@ -433,4 +695,6 @@ class TestLabTrackPresetsAndTechFPVProfile:
         assert metrics.off_track_frames == 0
         assert metrics.mean_abs_lateral_offset < 0.35
         assert len(metrics.lap_times_sec) == 1
+        assert metrics.total_frames == round(metrics.elapsed_sec * profile.fps)
+        assert metrics.lap_times_sec[0] == pytest.approx(metrics.elapsed_sec)
         assert preview is not None

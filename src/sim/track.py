@@ -39,6 +39,103 @@ def _catmull_rom_closed(waypoints: np.ndarray, samples_per_segment: int = 40) ->
     return np.vstack(sampled)
 
 
+def _sample_circle_arc(
+    center: np.ndarray,
+    radius_m: float,
+    start_rad: float,
+    sweep_rad: float,
+    max_step_m: float = 0.004,
+) -> np.ndarray:
+    """Sample a circular arc at a bounded world-space interval."""
+    arc_length = abs(sweep_rad) * radius_m
+    sample_count = max(2, int(math.ceil(arc_length / max_step_m)) + 1)
+    angles = start_rad + np.linspace(
+        0.0, sweep_rad, sample_count, dtype=np.float64
+    )
+    return center + radius_m * np.column_stack((np.cos(angles), np.sin(angles)))
+
+
+def _round_closed_polyline(
+    waypoints: np.ndarray,
+    radius_m: float,
+    max_step_m: float = 0.004,
+) -> np.ndarray:
+    """Replace polygon corners with tangent circular arcs and sample the closed path."""
+    vertex_count = waypoints.shape[0]
+    entries: list[np.ndarray] = []
+    exits: list[np.ndarray] = []
+    centers: list[np.ndarray | None] = []
+    start_angles: list[float] = []
+    sweeps: list[float] = []
+    cutbacks: list[float] = []
+
+    for index, point in enumerate(waypoints):
+        incoming = point - waypoints[index - 1]
+        outgoing = waypoints[(index + 1) % vertex_count] - point
+        incoming /= np.linalg.norm(incoming)
+        outgoing /= np.linalg.norm(outgoing)
+        cross = float(incoming[0] * outgoing[1] - incoming[1] * outgoing[0])
+        sweep = math.atan2(cross, float(np.dot(incoming, outgoing)))
+        cutback = (
+            radius_m * math.tan(abs(sweep) / 2.0)
+            if abs(sweep) > 1e-8
+            else 0.0
+        )
+        entry = point - cutback * incoming
+        exit_point = point + cutback * outgoing
+        entries.append(entry)
+        exits.append(exit_point)
+        cutbacks.append(cutback)
+        sweeps.append(sweep)
+
+        if abs(sweep) <= 1e-8:
+            centers.append(None)
+            start_angles.append(0.0)
+            continue
+
+        left_normal = np.array([-incoming[1], incoming[0]], dtype=np.float64)
+        center = entry + math.copysign(radius_m, sweep) * left_normal
+        centers.append(center)
+        start_angles.append(
+            math.atan2(float(entry[1] - center[1]), float(entry[0] - center[0]))
+        )
+
+    for index in range(vertex_count):
+        edge_length = float(
+            np.linalg.norm(waypoints[(index + 1) % vertex_count] - waypoints[index])
+        )
+        if cutbacks[index] + cutbacks[(index + 1) % vertex_count] >= edge_length:
+            raise ConfigurationError(
+                "Lab track corner radii overlap on a centerline segment."
+            )
+
+    sampled: list[np.ndarray] = []
+    for index in range(vertex_count):
+        center = centers[index]
+        if center is None:
+            corner = waypoints[index][None, :]
+        else:
+            corner = _sample_circle_arc(
+                center,
+                radius_m,
+                start_angles[index],
+                sweeps[index],
+                max_step_m,
+            )
+        if sampled and np.linalg.norm(sampled[-1] - corner[0]) <= 1e-9:
+            corner = corner[1:]
+        sampled.extend(corner)
+
+        next_entry = entries[(index + 1) % vertex_count]
+        segment = next_entry - exits[index]
+        segment_length = float(np.linalg.norm(segment))
+        segment_steps = max(1, int(math.ceil(segment_length / max_step_m)))
+        for step in range(1, segment_steps):
+            sampled.append(exits[index] + segment * (step / segment_steps))
+
+    return np.asarray(sampled, dtype=np.float64)
+
+
 class RaceTrackMap:
     """Closed indoor racing mat with straights, hairpins, curbs, and start/finish line.
 
@@ -222,20 +319,108 @@ class RaceTrackMap:
 
     @staticmethod
     def _build_lab_centerline(preset: TrackPreset) -> np.ndarray:
-        """Return a smooth ``(N, 2)`` lab loop with room for both lane borders."""
-        angles = np.linspace(
-            0.0, 2.0 * math.pi, 720, endpoint=False, dtype=np.float64
-        )
+        """Return a rounded lab loop oriented from portrait photos by 90° CCW."""
+        # Portrait image coordinates (u across, v down) map to board coordinates
+        # as (x, y) = (1 - v, u), putting each 1.00 m side horizontally.
         if preset == "lab_pink":
-            x = 0.5 + 0.36 * np.cos(angles) + 0.012 * np.cos(3.0 * angles)
-            y = 0.35 + 0.20 * np.sin(angles)
-        elif preset == "lab_white_1":
-            x = 0.5 + 0.36 * np.cos(angles) - 0.012 * np.cos(3.0 * angles)
-            y = 0.35 + 0.20 * np.sin(angles)
-        else:
-            x = 0.5 + 0.35 * np.cos(angles) + 0.008 * np.sin(2.0 * angles)
-            y = 0.35 + 0.21 * np.sin(angles) + 0.006 * np.sin(3.0 * angles)
-        return np.column_stack((x, y))
+            waypoints = np.array(
+                [
+                    [0.10, 0.08],
+                    [0.92, 0.08],
+                    [0.92, 0.26],
+                    [0.70, 0.26],
+                    [0.70, 0.44],
+                    [0.92, 0.44],
+                    [0.92, 0.62],
+                    [0.10, 0.62],
+                ],
+                dtype=np.float64,
+            )
+            centerline = _round_closed_polyline(waypoints, radius_m=0.085)
+            start_index = int(
+                np.argmin(
+                    np.linalg.norm(
+                        centerline - np.array([0.20, 0.08], dtype=np.float64),
+                        axis=1,
+                    )
+                )
+            )
+            return np.roll(centerline, -start_index, axis=0)
+
+        if preset == "lab_white_1":
+            return RaceTrackMap._build_white_one_centerline()
+        return RaceTrackMap._build_white_two_centerline()
+
+    @staticmethod
+    def _build_white_one_centerline() -> np.ndarray:
+        """Build the #1 track with a top straight and two broad inward lobes."""
+        left_x, right_x = 0.16, 0.84
+        turn_radius = 0.085
+        straight_y = 0.60
+        wave_y = straight_y - 2.0 * turn_radius
+        right_turn = _sample_circle_arc(
+            np.array([right_x, straight_y - turn_radius], dtype=np.float64),
+            turn_radius,
+            math.pi / 2.0,
+            -math.pi,
+        )
+        t = np.linspace(0.0, 1.0, 401, dtype=np.float64)
+        double_lobe = wave_y - 0.06 * np.sin(2.0 * math.pi * t) ** 2
+        lower_return = np.column_stack(
+            (right_x - (right_x - left_x) * t, double_lobe)
+        )
+        left_turn = _sample_circle_arc(
+            np.array([left_x, straight_y - turn_radius], dtype=np.float64),
+            turn_radius,
+            -math.pi / 2.0,
+            -math.pi,
+        )
+        top_straight = np.column_stack(
+            (
+                np.linspace(left_x, right_x, 171, dtype=np.float64),
+                np.full(171, straight_y, dtype=np.float64),
+            )
+        )
+        return np.vstack(
+            [segment[:-1] for segment in (top_straight, right_turn, lower_return, left_turn)]
+        )
+
+    @staticmethod
+    def _build_white_two_centerline() -> np.ndarray:
+        """Build the #2 track with rounded ends joined by a wide inward C-arc."""
+        left_x, right_x = 0.16, 0.84
+        turn_radius = 0.085
+        bottom_y = 0.10
+        arc_start_y = bottom_y + 2.0 * turn_radius
+        bottom_straight = np.column_stack(
+            (
+                np.linspace(left_x, right_x, 171, dtype=np.float64),
+                np.full(171, bottom_y, dtype=np.float64),
+            )
+        )
+        right_turn = _sample_circle_arc(
+            np.array([right_x, bottom_y + turn_radius], dtype=np.float64),
+            turn_radius,
+            -math.pi / 2.0,
+            math.pi,
+        )
+        t = np.linspace(0.0, 1.0, 401, dtype=np.float64)
+        inward_c_arc = arc_start_y + 0.14 * np.sin(math.pi * t) ** 2
+        upper_return = np.column_stack(
+            (right_x - (right_x - left_x) * t, inward_c_arc)
+        )
+        left_turn = _sample_circle_arc(
+            np.array([left_x, bottom_y + turn_radius], dtype=np.float64),
+            turn_radius,
+            math.pi / 2.0,
+            math.pi,
+        )
+        return np.vstack(
+            [
+                segment[:-1]
+                for segment in (bottom_straight, right_turn, upper_return, left_turn)
+            ]
+        )
 
     def world_to_texture(self, points_m: np.ndarray) -> np.ndarray:
         """Convert ``(N, 2)`` world ``(x, y)`` meters to texture pixel ``(tx, ty)``."""
@@ -447,40 +632,6 @@ class RaceTrackMap:
                     thickness=dash_thickness,
                     lineType=cv2.LINE_AA,
                 )
-
-        # Checkered start/finish bar
-        p_center = self._centerline[0]
-        n_vec = self._right_normals[0]
-        t_vec = self._tangents[0]
-        num_checks = 6
-        lat_edges = np.linspace(
-            -self._half_width_m * 0.8,
-            self._half_width_m * 0.8,
-            num_checks + 1,
-        )
-        check_step = (2.0 * self._half_width_m * 0.8) / num_checks
-        for row in range(2):
-            lon_start = (row - 1) * check_step
-            lon_end = row * check_step
-            for col in range(num_checks):
-                if (row + col) % 2 == 0:
-                    lat_start = float(lat_edges[col])
-                    lat_end = float(lat_edges[col + 1])
-                    world_cell = np.array(
-                        [
-                            p_center + lat_start * n_vec + lon_start * t_vec,
-                            p_center + lat_end * n_vec + lon_start * t_vec,
-                            p_center + lat_end * n_vec + lon_end * t_vec,
-                            p_center + lat_start * n_vec + lon_end * t_vec,
-                        ],
-                        dtype=np.float64,
-                    )
-                    cell_px = np.round(self.world_to_texture(world_cell)).astype(
-                        np.int32
-                    )
-                    cv2.fillConvexPoly(
-                        tex, cell_px, (25, 25, 25), lineType=cv2.LINE_AA
-                    )
 
         if self._distractors:
             if self._preset == "lab_pink":
