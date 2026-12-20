@@ -116,18 +116,38 @@ class LaneImagePreprocessor:
                 "camera_matrix and dist_coeffs must both be provided or both be None."
             )
         if camera_matrix is not None and dist_coeffs is not None:
-            cam_arr = np.asarray(camera_matrix, dtype=np.float64)
-            dist_arr = np.asarray(dist_coeffs, dtype=np.float64)
-            if cam_arr.shape != (3, 3) or not np.all(np.isfinite(cam_arr)):
+            try:
+                cam_arr = np.asarray(camera_matrix, dtype=np.float64)
+                dist_arr = np.asarray(dist_coeffs, dtype=np.float64)
+            except (TypeError, ValueError) as exc:
                 raise ConfigurationError(
-                    f"camera_matrix must be finite with shape (3, 3), got {cam_arr.shape}."
-                )
-            if dist_arr.ndim not in (1, 2) or dist_arr.size == 0 or not np.all(np.isfinite(dist_arr)):
+                    "camera_matrix and dist_coeffs must contain numeric values."
+                ) from exc
+            if (
+                cam_arr.shape != (3, 3)
+                or not np.all(np.isfinite(cam_arr))
+                or cam_arr[0, 0] <= 0.0
+                or cam_arr[1, 1] <= 0.0
+            ):
                 raise ConfigurationError(
-                    "dist_coeffs must be a non-empty finite 1D or 2D array."
+                    "camera_matrix must be finite with shape (3, 3) and positive "
+                    f"focal lengths, got {cam_arr.shape}."
                 )
-            self._camera_matrix = cam_arr
-            self._dist_coeffs = dist_arr
+            if (
+                dist_arr.ndim not in (1, 2)
+                or (
+                    dist_arr.ndim == 2
+                    and dist_arr.shape[0] != 1
+                    and dist_arr.shape[1] != 1
+                )
+                or dist_arr.size not in (4, 5, 8, 12, 14)
+                or not np.all(np.isfinite(dist_arr))
+            ):
+                raise ConfigurationError(
+                    "dist_coeffs must be a finite vector with 4, 5, 8, 12, or 14 values."
+                )
+            self._camera_matrix = cam_arr.copy()
+            self._dist_coeffs = dist_arr.copy()
 
         if (
             isinstance(morph_kernel_size, bool)

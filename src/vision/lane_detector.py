@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 
 from src.core.exceptions import ConfigurationError, InvalidFrameError, LaneDetectionError
@@ -102,6 +103,8 @@ class ClassicalLaneDetector(LaneDetector):
             )
 
         binary_bev = self._preprocessor.preprocess(frame)
+        if self._use_border_fusion:
+            binary_bev = self._remove_short_components(binary_bev)
         bev_h, bev_w = binary_bev.shape
         nonzero_y, nonzero_x = np.nonzero(binary_bev)
 
@@ -109,7 +112,12 @@ class ClassicalLaneDetector(LaneDetector):
             return self._empty_geometry(bev_w)
 
         midpoint = bev_w // 2
-        histogram = np.sum(binary_bev[bev_h // 2 :, :] > 0, axis=0)
+        histogram_region = (
+            binary_bev[max(0, bev_h - max(1, bev_h // 4)) :, :]
+            if self._use_border_fusion
+            else binary_bev[bev_h // 2 :, :]
+        )
+        histogram = np.sum(histogram_region > 0, axis=0)
         if int(np.max(histogram)) == 0:
             histogram = np.sum(binary_bev > 0, axis=0)
 
@@ -181,6 +189,19 @@ class ClassicalLaneDetector(LaneDetector):
             )
         except LaneDetectionError:
             return self._empty_geometry(bev_w)
+
+    @staticmethod
+    def _remove_short_components(binary_bev: np.ndarray) -> np.ndarray:
+        """Suppress short disconnected markings before fusing continuous borders."""
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            binary_bev, connectivity=8
+        )
+        if num_labels <= 1:
+            return np.zeros_like(binary_bev)
+        min_vertical_span = max(3, binary_bev.shape[0] // 5)
+        keep = stats[:, cv2.CC_STAT_HEIGHT] >= min_vertical_span
+        keep[0] = False
+        return np.where(keep[labels], np.uint8(255), np.uint8(0))
 
     def _find_border_peaks(
         self, histogram: np.ndarray, midpoint: int

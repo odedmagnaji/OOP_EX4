@@ -222,69 +222,20 @@ class RaceTrackMap:
 
     @staticmethod
     def _build_lab_centerline(preset: TrackPreset) -> np.ndarray:
-        """Return a smooth closed ``(N, 2)`` centerline strictly inside ``1.00 x 0.70 m``."""
+        """Return a smooth ``(N, 2)`` lab loop with room for both lane borders."""
+        angles = np.linspace(
+            0.0, 2.0 * math.pi, 720, endpoint=False, dtype=np.float64
+        )
         if preset == "lab_pink":
-            # Long left straight, top turn, double-notch / two horseshoes on right
-            waypoints = np.array(
-                [
-                    [0.14, 0.22],
-                    [0.14, 0.48],
-                    [0.24, 0.59],
-                    [0.52, 0.59],
-                    [0.78, 0.58],
-                    [0.86, 0.49],
-                    [0.74, 0.41],
-                    [0.64, 0.35],
-                    [0.74, 0.29],
-                    [0.86, 0.21],
-                    [0.78, 0.12],
-                    [0.48, 0.11],
-                    [0.24, 0.12],
-                ],
-                dtype=np.float64,
-            )
+            x = 0.5 + 0.36 * np.cos(angles) + 0.012 * np.cos(3.0 * angles)
+            y = 0.35 + 0.20 * np.sin(angles)
         elif preset == "lab_white_1":
-            # Long right straight, prominent S / double hairpin on the left
-            waypoints = np.array(
-                [
-                    [0.86, 0.48],
-                    [0.86, 0.22],
-                    [0.76, 0.12],
-                    [0.48, 0.11],
-                    [0.22, 0.12],
-                    [0.14, 0.21],
-                    [0.26, 0.29],
-                    [0.36, 0.35],
-                    [0.26, 0.41],
-                    [0.14, 0.49],
-                    [0.22, 0.58],
-                    [0.52, 0.59],
-                    [0.78, 0.58],
-                ],
-                dtype=np.float64,
-            )
+            x = 0.5 + 0.36 * np.cos(angles) - 0.012 * np.cos(3.0 * angles)
+            y = 0.35 + 0.20 * np.sin(angles)
         else:
-            # lab_white_2: long left straight, rounded C/S curve on the right
-            waypoints = np.array(
-                [
-                    [0.15, 0.22],
-                    [0.15, 0.48],
-                    [0.26, 0.59],
-                    [0.56, 0.59],
-                    [0.80, 0.55],
-                    [0.86, 0.44],
-                    [0.75, 0.35],
-                    [0.85, 0.24],
-                    [0.78, 0.13],
-                    [0.50, 0.11],
-                    [0.25, 0.12],
-                ],
-                dtype=np.float64,
-            )
-        loop = _catmull_rom_closed(waypoints, samples_per_segment=30)
-        for _ in range(20):
-            loop = 0.25 * np.roll(loop, 1, axis=0) + 0.5 * loop + 0.25 * np.roll(loop, -1, axis=0)
-        return loop
+            x = 0.5 + 0.35 * np.cos(angles) + 0.008 * np.sin(2.0 * angles)
+            y = 0.35 + 0.21 * np.sin(angles) + 0.006 * np.sin(3.0 * angles)
+        return np.column_stack((x, y))
 
     def world_to_texture(self, points_m: np.ndarray) -> np.ndarray:
         """Convert ``(N, 2)`` world ``(x, y)`` meters to texture pixel ``(tx, ty)``."""
