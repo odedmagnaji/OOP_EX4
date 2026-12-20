@@ -31,6 +31,7 @@ class OpenCVVideoSource(FrameSource):
         *,
         fallback_fps: float | None = None,
         source_id: str | None = None,
+        buffer_size: int | None = None,
     ) -> None:
         """Open ``source`` and read its native FPS and frame resolution.
 
@@ -39,12 +40,21 @@ class OpenCVVideoSource(FrameSource):
             fallback_fps: Optional explicit FPS used only when the backend
                 reports a non-positive or non-finite FPS.
             source_id: Optional identifier stamped onto emitted ``FramePacket``s.
+            buffer_size: Optional ``CAP_PROP_BUFFERSIZE`` (e.g. ``1`` for low-latency RTSP).
 
         Raises:
             ConfigurationError: If arguments are invalid.
             MediaIOError: If the source cannot be opened or reports invalid
                 dimensions/FPS (without ``fallback_fps``).
         """
+        if buffer_size is not None and (
+            isinstance(buffer_size, bool)
+            or not isinstance(buffer_size, int)
+            or buffer_size <= 0
+        ):
+            raise ConfigurationError(
+                f"buffer_size must be a positive integer or None, got {buffer_size}."
+            )
         if fallback_fps is not None and (
             isinstance(fallback_fps, bool)
             or not isinstance(fallback_fps, (int, float))
@@ -97,6 +107,9 @@ class OpenCVVideoSource(FrameSource):
         try:
             if not self._cap.isOpened():
                 raise MediaIOError(f"Failed to open video source: {self._raw_source}")
+
+            if buffer_size is not None:
+                self._cap.set(cv2.CAP_PROP_BUFFERSIZE, buffer_size)
 
             reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS))
             if math.isfinite(reported_fps) and reported_fps > 0.0:
