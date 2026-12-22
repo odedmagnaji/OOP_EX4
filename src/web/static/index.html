@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Autonomous RC Car Control</title>
+  <style>
+    :root {
+      --bg: #0f141b;
+      --panel: #18202b;
+      --border: #2a3544;
+      --text: #e6edf3;
+      --muted: #93a1b3;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --danger-dark: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.4;
+    }
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px;
+      display: grid;
+      gap: 12px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    h1 { font-size: 1.1rem; margin: 0; }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    button {
+      border: 0;
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      background: var(--accent);
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-stop { background: #475569; }
+    .btn-estop {
+      background: var(--danger);
+      border: 2px solid #fca5a5;
+      font-size: 1.05rem;
+      padding: 10px 22px;
+      letter-spacing: 0.04em;
+    }
+    .btn-estop:hover { background: var(--danger-dark); }
+    .error-banner {
+      display: none;
+      background: #450a0a;
+      border: 1px solid var(--danger);
+      color: #fecaca;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 0.9rem;
+    }
+    .telemetry {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+      gap: 8px;
+    }
+    .metric {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .metric .label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; }
+    .metric .val { font-size: 1rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .state-IDLE { color: var(--muted); }
+    .state-RUNNING { color: var(--ok); }
+    .state-STOPPED { color: var(--warn); }
+    .state-ERROR { color: var(--danger); }
+    .main-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr);
+      gap: 12px;
+    }
+    @media (max-width: 760px) {
+      .main-grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .card h2 { font-size: 0.95rem; margin: 0 0 10px 0; color: var(--muted); }
+    .stream-box {
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #090d12;
+      border-radius: 8px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .stream-box img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+    .form-grid { display: grid; gap: 10px; }
+    .field { display: grid; gap: 4px; }
+    .field label {
+      font-size: 0.84rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+    }
+    select, input[type="text"] {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0f141b;
+      color: var(--text);
+      font-size: 0.92rem;
+    }
+    input[type="range"] { width: 100%; }
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.92rem;
+      padding-top: 4px;
+    }
+    .recordings-list {
+      display: grid;
+      gap: 8px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .rec-item {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      background: #0f141b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.86rem;
+    }
+    .rec-item button { padding: 5px 10px; font-size: 0.8rem; }
+    .player-wrap { margin-top: 10px; display: none; }
+    .player-wrap video { width: 100%; border-radius: 8px; background: #000; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Autonomous FPV RC Car</h1>
+      <div class="actions">
+        <button id="btnStart" type="button">Start</button>
+        <button id="btnStop" type="button" class="btn-stop">Stop</button>
+        <button id="btnEstop" type="button" class="btn-estop">E-STOP</button>
+      </div>
+    </header>
+
+    <div id="errorBanner" class="error-banner"></div>
+
+    <section class="telemetry" aria-label="Live Telemetry">
+      <div class="metric"><div class="label">State</div><div id="mState" class="val state-IDLE">IDLE</div></div>
+      <div class="metric"><div class="label">FPS</div><div id="mFps" class="val">0.0</div></div>
+      <div class="metric"><div class="label">Age / Drop</div><div id="mAge" class="val">0 ms / 0</div></div>
+      <div class="metric"><div class="label">Lat Offset</div><div id="mLat" class="val">0.000</div></div>
+      <div class="metric"><div class="label">Confidence</div><div id="mConf" class="val">0.00</div></div>
+      <div class="metric"><div class="label">Wheel</div><div id="mWheel" class="val">50.0</div></div>
+      <div class="metric"><div class="label">Speed</div><div id="mSpeed" class="val">0.0</div></div>
+      <div class="metric"><div class="label">Off-Track</div><div id="mOff" class="val">0</div></div>
+    </section>
+
+    <div class="main-grid">
+      <section class="card">
+        <h2>Live Annotated Stream</h2>
+        <div class="stream-box">
+          <img id="streamImg" src="/stream.mjpg" alt="Live annotated FPV stream">
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Controls &amp; Live Tuning</h2>
+        <div class="form-grid">
+          <div class="field">
+            <label for="modeSelect">Mode</label>
+            <select id="modeSelect">
+              <option value="sim" selected>Sim</option>
+              <option value="video">Video Replay</option>
+              <option value="live">Live RC Car</option>
+            </select>
+          </div>
+
+          <div id="trackGroup" class="field">
+            <label for="trackSelect">Sim Track</label>
+            <select id="trackSelect">
+              <option value="lab_pink" selected>lab_pink</option>
+              <option value="lab_white_1">lab_white_1</option>
+              <option value="lab_white_2">lab_white_2</option>
+            </select>
+          </div>
+
+          <div id="videoGroup" class="field hidden">
+            <label for="videoPathInput">Video Path (e.g. outputs/runs/.../overlay.mp4)</label>
+            <input id="videoPathInput" type="text" placeholder="runs/.../original.mp4">
+          </div>
+
+          <div class="field">
+            <label for="controllerSelect">Controller (live)</label>
+            <select id="controllerSelect">
+              <option value="pid" selected>PID</option>
+              <option value="pure_pursuit">Pure Pursuit</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="throttleSlider">max_throttle <span id="throttleVal">160</span></label>
+            <input id="throttleSlider" type="range" min="130" max="210" step="1" value="160">
+          </div>
+
+          <div class="field">
+            <label for="trimSlider">trim <span id="trimVal">-16</span></label>
+            <input id="trimSlider" type="range" min="-40" max="40" step="1" value="-16">
+          </div>
+
+          <label class="checkbox-row">
+            <input id="recordCheck" type="checkbox">
+            <span>Record MP4 + CSV to outputs/</span>
+          </label>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Recorded Clips (outputs/)</h2>
+      <div id="recordingsList" class="recordings-list"></div>
+      <div id="playerWrap" class="player-wrap">
+        <video id="clipPlayer" controls></video>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const el = (id) => document.getElementById(id);
+    const modeSelect = el("modeSelect");
+    const trackGroup = el("trackGroup");
+    const videoGroup = el("videoGroup");
+    const trackSelect = el("trackSelect");
+    const videoPathInput = el("videoPathInput");
+    const controllerSelect = el("controllerSelect");
+    const throttleSlider = el("throttleSlider");
+    const throttleVal = el("throttleVal");
+    const trimSlider = el("trimSlider");
+    const trimVal = el("trimVal");
+    const recordCheck = el("recordCheck");
+    const streamImg = el("streamImg");
+    const errorBanner = el("errorBanner");
+
+    function updateModeVisibility() {
+      const m = modeSelect.value;
+      trackGroup.classList.toggle("hidden", m !== "sim");
+      videoGroup.classList.toggle("hidden", m !== "video");
+    }
+
+    async function postJson(url, body) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "Request failed");
+      }
+      return data;
+    }
+
+    function showError(msg) {
+      if (msg) {
+        errorBanner.textContent = msg;
+        errorBanner.style.display = "block";
+      } else {
+        errorBanner.textContent = "";
+        errorBanner.style.display = "none";
+      }
+    }
+
+    function applyStatus(s) {
+      const mState = el("mState");
+      mState.textContent = s.state;
+      mState.className = "val state-" + s.state;
+      el("mFps").textContent = Number(s.fps).toFixed(1);
+      el("mAge").textContent = `${Number(s.frame_age_ms).toFixed(0)} ms / ${s.dropped_frames}`;
+      el("mLat").textContent = Number(s.lateral_offset).toFixed(3);
+      el("mConf").textContent = Number(s.confidence).toFixed(2);
+      el("mWheel").textContent = Number(s.wheel).toFixed(1);
+      el("mSpeed").textContent = Number(s.speed).toFixed(1);
+      el("mOff").textContent = String(s.off_track_frames);
+      showError(s.error_message);
+    }
+
+    async function pushLiveConfig() {
+      try {
+        const s = await postJson("/api/config", {
+          controller: controllerSelect.value,
+          max_throttle: Number(throttleSlider.value),
+          trim: Number(trimSlider.value),
+          record: recordCheck.checked,
+        });
+        applyStatus(s);
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    el("btnStart").addEventListener("click", async () => {
+      try {
+        showError("");
+        const s = await postJson("/api/start", {
+          mode: modeSelect.value,
+          track: trackSelect.value,
+          video_path: videoPathInput.value.trim(),
+          controller: controllerSelect.value,
+          max_throttle: Number(throttleSlider.value),
+          trim: Number(trimSlider.value),
+          record: recordCheck.checked,
+        });
+        applyStatus(s);
+        streamImg.src = "/stream.mjpg?t=" + Date.now();
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    el("btnStop").addEventListener("click", async () => {
+      try {
+        const s = await postJson("/api/stop");
+        applyStatus(s);
+        refreshRecordings();
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    el("btnEstop").addEventListener("click", async () => {
+      try {
+        const s = await postJson("/api/estop");
+        applyStatus(s);
+        refreshRecordings();
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    modeSelect.addEventListener("change", updateModeVisibility);
+    controllerSelect.addEventListener("change", pushLiveConfig);
+    recordCheck.addEventListener("change", pushLiveConfig);
+    throttleSlider.addEventListener("input", () => {
+      throttleVal.textContent = throttleSlider.value;
+    });
+    throttleSlider.addEventListener("change", pushLiveConfig);
+    trimSlider.addEventListener("input", () => {
+      trimVal.textContent = trimSlider.value;
+    });
+    trimSlider.addEventListener("change", pushLiveConfig);
+
+    async function refreshRecordings() {
+      try {
+        const res = await fetch("/api/recordings");
+        const data = await res.json();
+        const list = el("recordingsList");
+        list.innerHTML = "";
+        if (!data.recordings || data.recordings.length === 0) {
+          list.innerHTML = '<div style="color:var(--muted);font-size:0.85rem;">No MP4 clips in outputs/ yet.</div>';
+          return;
+        }
+        for (const item of data.recordings) {
+          const row = document.createElement("div");
+          row.className = "rec-item";
+          const kb = Math.round(item.size_bytes / 1024);
+          row.innerHTML = `<span>${item.rel_path} (${kb} KB)</span>`;
+          const btns = document.createElement("div");
+          btns.style.display = "flex";
+          btns.style.gap = "6px";
+
+          const playBtn = document.createElement("button");
+          playBtn.type = "button";
+          playBtn.textContent = "Watch";
+          playBtn.onclick = () => {
+            const player = el("clipPlayer");
+            el("playerWrap").style.display = "block";
+            player.src = item.url;
+            player.play().catch(() => {});
+          };
+
+          const useBtn = document.createElement("button");
+          useBtn.type = "button";
+          useBtn.className = "btn-stop";
+          useBtn.textContent = "Use Replay";
+          useBtn.onclick = () => {
+            modeSelect.value = "video";
+            updateModeVisibility();
+            videoPathInput.value = item.rel_path;
+          };
+
+          btns.appendChild(playBtn);
+          btns.appendChild(useBtn);
+          row.appendChild(btns);
+          list.appendChild(row);
+        }
+      } catch (_) {}
+    }
+
+    async function pollStatus() {
+      try {
+        const res = await fetch("/api/status");
+        if (res.ok) {
+          applyStatus(await res.json());
+        }
+      } catch (_) {}
+    }
+
+    updateModeVisibility();
+    refreshRecordings();
+    pollStatus();
+    setInterval(pollStatus, 500);
+    setInterval(refreshRecordings, 5000);
+  </script>
+</body>
+</html>

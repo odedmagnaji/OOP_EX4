@@ -318,6 +318,26 @@ class TechFPVActuator(VehicleActuator):
         with self._lock:
             return self._closed
 
+    def update_config(self, config: TechFPVCarConfig) -> None:
+        """Thread-safely update calibration and throttle limits on a live actuator."""
+        if not isinstance(config, TechFPVCarConfig):
+            raise ConfigurationError(
+                "config must be an instance of TechFPVCarConfig."
+            )
+        builder = TechFPVPacketBuilder(config)
+        with self._lock:
+            if self._closed or self._closing:
+                raise ActuatorConnectionError(
+                    "Cannot update_config on a closing or closed TechFPVActuator."
+                )
+            self._config = config
+            self._builder = builder
+            self._address = (config.car_ip, config.control_port)
+            if self._last_command is not None:
+                self._current_packet = builder.build(self._last_command)
+            else:
+                self._current_packet = builder.build_stop()
+
     def start(self) -> None:
         """Start the background 20 Hz UDP heartbeat thread if not already running."""
         with self._lock:

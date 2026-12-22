@@ -1,0 +1,585 @@
+"""Thread-safe background pipeline lifecycle and telemetry manager."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import math
+from pathlib import Path
+import threading
+import time
+
+import numpy as np
+
+from src.control.pure_pursuit import PurePursuitController
+from src.core.exceptions import ConfigurationError, MediaIOError, RCControlError
+from src.core.interfaces import FrameSource, VehicleActuator
+from src.core.models import ControlCommand, FramePacket, LaneGeometry
+from src.engine.race_engine import RaceEngine
+from src.io.actuators import NullActuator
+from src.io.rc_car import TechFPVActuator, TechFPVCarConfig
+from src.io.video_source import OpenCVVideoSource
+from src.sim.fpv_camera import FPVCameraRenderer
+from src.sim.presets import (
+    LabControlProfile,
+    TechFPVSimProfile,
+    create_lab_pipeline,
+)
+from src.sim.simulator import FPVSimulator
+from src.sim.track import RaceTrackMap
+from src.web.models import (
+    ControllerName,
+    MAX_THROTTLE_LIMIT,
+    MAX_TRIM_LIMIT,
+    MIN_THROTTLE_LIMIT,
+    MIN_TRIM_LIMIT,
+    RecordingItem,
+    SessionConfig,
+    SessionState,
+    SessionStatus,
+    VALID_CONTROLLERS,
+    validate_int_bounds,
+)
+from src.web.pipeline_adapters import (
+    LiveSwitchableController,
+    LiveTelemetryRenderer,
+    ToggleableRecorder,
+    encode_jpeg,
+)
+
+LiveSourceFactory = Callable[[SessionConfig], FrameSource]
+LiveActuatorFactory = Callable[[SessionConfig], VehicleActuator]
+
+_SIM_FRAME_SIZE: tuple[int, int] = (320, 240)
+_WHEELBASE_M: float = 0.044
+_MAX_STEERING_DEG: float = 19.0
+
+
+def _default_live_source_factory(config: SessionConfig) -> FrameSource:
+    """Open the live RTSP/UDP camera stream with 150 ms stale-frame skip."""
+    return OpenCVVideoSource(
+        config.rtsp_url,
+        fallback_fps=25.0,
+        buffer_size=1,
+        max_frame_age_sec=0.150,
+    )
+
+
+def _build_rc_config(config: SessionConfig) -> TechFPVCarConfig:
+    """Build a ``TechFPVCarConfig`` from web UI session settings."""
+    return TechFPVCarConfig(
+        car_ip=config.car_ip,
+        control_port=config.control_port,
+        rtsp_url=config.rtsp_url,
+        steering_center=128 + config.trim,
+        throttle_max_forward=config.max_throttle,
+    )
+
+
+def _default_live_actuator_factory(config: SessionConfig) -> VehicleActuator:
+    """Create the UDP heartbeat actuator for the Tech FPV RC car."""
+    return TechFPVActuator(_build_rc_config(config))
+
+
+class PipelineManager:
+    """Manages a single background ``RaceEngine`` worker and live web telemetry."""
+
+    def __init__(
+        self,
+        *,
+        outputs_root: Path | str = Path("outputs"),
+        live_source_factory: LiveSourceFactory | None = None,
+        live_actuator_factory: LiveActuatorFactory | None = None,
+    ) -> None:
+        """Initialize the manager with safe ``outputs/`` root and optional factories."""
+        self._outputs_root: Path = Path(outputs_root).resolve()
+        self._outputs_root.mkdir(parents=True, exist_ok=True)
+        self._live_source_factory: LiveSourceFactory = (
+            live_source_factory
+            if live_source_factory is not None
+            else _default_live_source_factory
+        )
+        self._live_actuator_factory: LiveActuatorFactory = (
+            live_actuator_factory
+            if live_actuator_factory is not None
+            else _default_live_actuator_factory
+        )
+
+        self._lock: threading.Lock = threading.Lock()
+        self._frame_cond: threading.Condition = threading.Condition(self._lock)
+        self._stop_event: threading.Event = threading.Event()
+        self._worker: threading.Thread | None = None
+
+        self._config: SessionConfig = SessionConfig()
+        self._state: SessionState = "IDLE"
+        self._error_message: str | None = None
+        self._recording_dir: str | None = None
+
+        self._fps: float = 0.0
+        self._frame_index: int = 0
+        self._last_frame_index: int | None = None
+        self._last_frame_wall: float | None = None
+        self._dropped_frames: int = 0
+        self._lateral_offset: float = 0.0
+        self._confidence: float = 0.0
+        self._wheel: float = 50.0
+        self._speed: float = 0.0
+        self._off_track_frames: int = 0
+        self._laps_completed: int = 0
+
+        self._frame_seq: int = 0
+        self._latest_jpeg: bytes | None = None
+
+        self._active_controller: LiveSwitchableController | None = None
+        self._active_actuator: VehicleActuator | None = None
+        self._active_recorder: ToggleableRecorder | None = None
+        self._active_simulator: FPVSimulator | None = None
+
+    @property
+    def outputs_root(self) -> Path:
+        """Resolved root directory for recorded outputs."""
+        return self._outputs_root
+
+    def get_status(self) -> SessionStatus:
+        """Return an immutable snapshot of the current session state and telemetry."""
+        with self._lock:
+            frame_age_ms = (
+                max(0.0, (time.monotonic() - self._last_frame_wall) * 1000.0)
+                if self._last_frame_wall is not None and self._state == "RUNNING"
+                else 0.0
+            )
+            return SessionStatus(
+                state=self._state,
+                mode=self._config.mode,
+                track=self._config.track,
+                video_path=self._config.video_path,
+                controller=self._config.controller,
+                max_throttle=self._config.max_throttle,
+                trim=self._config.trim,
+                record=self._config.record,
+                fps=self._fps,
+                frame_index=self._frame_index,
+                frame_age_ms=frame_age_ms,
+                dropped_frames=self._dropped_frames,
+                lateral_offset=self._lateral_offset,
+                confidence=self._confidence,
+                wheel=self._wheel,
+                speed=self._speed,
+                off_track_frames=self._off_track_frames,
+                laps_completed=self._laps_completed,
+                error_message=self._error_message,
+                recording_dir=self._recording_dir,
+            )
+
+    def get_latest_jpeg(self) -> tuple[int, bytes | None]:
+        """Return ``(sequence_number, jpeg_bytes)`` for the latest rendered frame."""
+        with self._lock:
+            return (self._frame_seq, self._latest_jpeg)
+
+    def wait_for_frame(self, last_seq: int, timeout: float = 0.5) -> tuple[int, bytes | None]:
+        """Wait up to ``timeout`` seconds for a newer JPEG frame than ``last_seq``."""
+        with self._frame_cond:
+            if self._frame_seq == last_seq:
+                self._frame_cond.wait(timeout=timeout)
+            return (self._frame_seq, self._latest_jpeg)
+
+    def start(self, config: SessionConfig) -> SessionStatus:
+        """Stop any previous session and start a new background pipeline run."""
+        if not isinstance(config, SessionConfig):
+            raise ConfigurationError("config must be a SessionConfig.")
+
+        resolved_video: str = config.video_path
+        if config.mode == "video":
+            resolved_video = str(self._resolve_input_video(config.video_path))
+            config = SessionConfig(
+                mode=config.mode,
+                track=config.track,
+                video_path=resolved_video,
+                controller=config.controller,
+                max_throttle=config.max_throttle,
+                trim=config.trim,
+                record=config.record,
+                car_ip=config.car_ip,
+                control_port=config.control_port,
+                rtsp_url=config.rtsp_url,
+                pace_realtime=config.pace_realtime,
+            )
+
+        self.stop()
+
+        with self._lock:
+            self._config = config
+            self._state = "RUNNING"
+            self._error_message = None
+            self._recording_dir = None
+            self._fps = 0.0
+            self._frame_index = 0
+            self._last_frame_index = None
+            self._last_frame_wall = None
+            self._dropped_frames = 0
+            self._lateral_offset = 0.0
+            self._confidence = 0.0
+            self._wheel = 50.0
+            self._speed = 0.0
+            self._off_track_frames = 0
+            self._laps_completed = 0
+            self._stop_event.clear()
+
+            worker = threading.Thread(
+                target=self._worker_loop,
+                args=(config,),
+                name="web-pipeline-worker",
+                daemon=True,
+            )
+            self._worker = worker
+            worker.start()
+
+        return self.get_status()
+
+    def stop(self) -> SessionStatus:
+        """Signal the active worker to stop cleanly and wait for shutdown."""
+        with self._lock:
+            worker = self._worker
+            self._stop_event.set()
+            actuator = self._active_actuator
+
+        if actuator is not None:
+            try:
+                actuator.emergency_stop()
+            except Exception:
+                pass
+
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=3.0)
+
+        with self._lock:
+            if self._state == "RUNNING":
+                self._state = "STOPPED"
+            self._worker = None
+
+        return self.get_status()
+
+    def estop(self) -> SessionStatus:
+        """Immediately command neutral stop (128) on the actuator and halt the run."""
+        with self._lock:
+            actuator = self._active_actuator
+            self._stop_event.set()
+
+        if actuator is not None:
+            try:
+                actuator.emergency_stop()
+            except Exception:
+                pass
+
+        return self.stop()
+
+    def update_config(
+        self,
+        *,
+        controller: ControllerName | None = None,
+        max_throttle: int | None = None,
+        trim: int | None = None,
+        record: bool | None = None,
+    ) -> SessionStatus:
+        """Apply live tuning updates without restarting the active pipeline."""
+        with self._lock:
+            cfg = self._config
+            new_controller = cfg.controller if controller is None else controller
+            if new_controller not in VALID_CONTROLLERS:
+                raise ConfigurationError(
+                    f"controller must be one of {VALID_CONTROLLERS}, got {new_controller!r}."
+                )
+            new_max_throttle = (
+                cfg.max_throttle
+                if max_throttle is None
+                else validate_int_bounds(
+                    max_throttle,
+                    "max_throttle",
+                    min_value=MIN_THROTTLE_LIMIT,
+                    max_value=MAX_THROTTLE_LIMIT,
+                )
+            )
+            new_trim = (
+                cfg.trim
+                if trim is None
+                else validate_int_bounds(
+                    trim,
+                    "trim",
+                    min_value=MIN_TRIM_LIMIT,
+                    max_value=MAX_TRIM_LIMIT,
+                )
+            )
+            if record is not None and not isinstance(record, bool):
+                raise ConfigurationError("record must be a bool.")
+            new_record = cfg.record if record is None else record
+
+            updated = SessionConfig(
+                mode=cfg.mode,
+                track=cfg.track,
+                video_path=cfg.video_path,
+                controller=new_controller,
+                max_throttle=new_max_throttle,
+                trim=new_trim,
+                record=new_record,
+                car_ip=cfg.car_ip,
+                control_port=cfg.control_port,
+                rtsp_url=cfg.rtsp_url,
+                pace_realtime=cfg.pace_realtime,
+            )
+            self._config = updated
+            active_ctrl = self._active_controller
+            active_act = self._active_actuator
+            active_rec = self._active_recorder
+
+        if active_ctrl is not None and controller is not None:
+            active_ctrl.set_active(new_controller)
+        if active_act is not None and (max_throttle is not None or trim is not None):
+            if isinstance(active_act, TechFPVActuator):
+                active_act.update_config(_build_rc_config(updated))
+            else:
+                update_fn = getattr(active_act, "update_config", None)
+                if callable(update_fn):
+                    update_fn(_build_rc_config(updated))
+        if active_rec is not None and record is not None:
+            active_rec.set_enabled(new_record)
+
+        return self.get_status()
+
+    def list_recordings(self) -> list[RecordingItem]:
+        """List all recorded MP4 clips inside ``outputs/`` sorted newest first."""
+        if not self._outputs_root.exists():
+            return []
+        items: list[RecordingItem] = []
+        for path in self._outputs_root.rglob("*.mp4"):
+            if not path.is_file():
+                continue
+            try:
+                resolved = path.resolve()
+                if not resolved.is_relative_to(self._outputs_root):
+                    continue
+                stat = resolved.stat()
+                rel = resolved.relative_to(self._outputs_root)
+            except OSError:
+                continue
+            rel_posix = rel.as_posix()
+            run_id = rel.parts[1] if len(rel.parts) >= 2 and rel.parts[0] == "runs" else rel.parent.as_posix()
+            items.append(
+                RecordingItem(
+                    run_id=run_id,
+                    filename=resolved.name,
+                    rel_path=rel_posix,
+                    url=f"/outputs/{rel_posix}",
+                    size_bytes=stat.st_size,
+                    modified_ts=stat.st_mtime,
+                )
+            )
+        items.sort(key=lambda item: item.modified_ts, reverse=True)
+        return items
+
+    def resolve_output_video(self, rel_path: str) -> Path:
+        """Validate and resolve a relative MP4 path strictly inside ``outputs/``."""
+        if not isinstance(rel_path, str) or not rel_path.strip() or "\x00" in rel_path:
+            raise ConfigurationError("Invalid recording path.")
+        candidate = Path(rel_path.strip())
+        if candidate.is_absolute() or ".." in candidate.parts:
+            raise ConfigurationError("Path traversal outside outputs/ is not allowed.")
+        resolved = (self._outputs_root / candidate).resolve()
+        if not resolved.is_relative_to(self._outputs_root):
+            raise ConfigurationError("Path traversal outside outputs/ is not allowed.")
+        if resolved.suffix.lower() != ".mp4" or not resolved.is_file():
+            raise MediaIOError(f"Recording not found: {rel_path}")
+        return resolved
+
+    def shutdown(self) -> None:
+        """Stop any running session and ensure the RC car is safely stopped."""
+        self.estop()
+
+    def _resolve_input_video(self, raw_path: str) -> Path:
+        """Resolve an existing local video file path for replay mode."""
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+            raise ConfigurationError("video_path must be a non-empty file path.")
+        candidate = Path(raw_path.strip())
+        if not candidate.is_absolute():
+            # Allow relative paths like "runs/..." inside outputs/ as well as repo-relative paths.
+            in_outputs = (self._outputs_root / candidate).resolve()
+            if in_outputs.is_relative_to(self._outputs_root) and in_outputs.is_file():
+                return in_outputs
+        resolved = candidate.resolve()
+        if not resolved.is_file():
+            raise MediaIOError(f"Video file not found: {raw_path}")
+        return resolved
+
+    def _worker_loop(self, config: SessionConfig) -> None:
+        """Build and execute the Sense-Plan-Act pipeline with guaranteed cleanup."""
+        source: FrameSource | None = None
+        actuator: VehicleActuator | None = None
+        recorder: ToggleableRecorder | None = None
+        simulator: FPVSimulator | None = None
+
+        try:
+            profile = LabControlProfile()
+            if config.mode == "sim":
+                track = RaceTrackMap(track_preset=config.track, distractors=True)
+                camera = FPVCameraRenderer.from_tech_fpv(
+                    track,
+                    profile=TechFPVSimProfile(),
+                    frame_size=_SIM_FRAME_SIZE,
+                )
+                _, detector, pid_ctrl, base_renderer, kinematics = create_lab_pipeline(
+                    frame_size=_SIM_FRAME_SIZE,
+                    profile=profile,
+                )
+                simulator = FPVSimulator(
+                    track=track,
+                    camera=camera,
+                    kinematics=kinematics,
+                    fps=TechFPVSimProfile().fps,
+                    max_sim_sec=3600.0,
+                )
+                source = simulator
+                actuator = simulator
+            elif config.mode == "video":
+                source = OpenCVVideoSource(config.video_path, fallback_fps=20.0)
+                _, detector, pid_ctrl, base_renderer, _ = create_lab_pipeline(
+                    frame_size=source.frame_size,
+                    profile=profile,
+                )
+                actuator = NullActuator()
+            else:
+                source = self._live_source_factory(config)
+                _, detector, pid_ctrl, base_renderer, _ = create_lab_pipeline(
+                    frame_size=source.frame_size,
+                    profile=profile,
+                )
+                actuator = self._live_actuator_factory(config)
+
+            pure_pursuit = PurePursuitController(
+                image_width=float(profile.bev_size[0]),
+                image_height=float(profile.bev_size[1]),
+                meters_per_pixel=profile.lane_width_m / profile.bev_lane_width_px,
+                wheelbase_m=_WHEELBASE_M,
+                max_steering_rad=math.radians(_MAX_STEERING_DEG),
+                lookahead_ratio=profile.lookahead_ratio,
+                min_speed=profile.min_speed,
+                max_speed=profile.max_speed,
+                curvature_speed_gain=0.35,
+            )
+            switchable = LiveSwitchableController(
+                pid_controller=pid_ctrl,
+                pure_pursuit_controller=pure_pursuit,
+                initial=config.controller,
+            )
+            pace_sec = (
+                1.0 / source.fps
+                if config.pace_realtime and config.mode in ("sim", "video")
+                else 0.0
+            )
+            renderer = LiveTelemetryRenderer(
+                base_renderer,
+                on_frame=self._on_frame,
+                pace_interval_sec=pace_sec,
+                stop_event=self._stop_event,
+            )
+            recorder = ToggleableRecorder(
+                fps=source.fps,
+                frame_size=source.frame_size,
+                outputs_root=self._outputs_root,
+                enabled=config.record,
+                on_dir_change=self._on_recording_dir_change,
+            )
+
+            with self._lock:
+                self._active_controller = switchable
+                self._active_actuator = actuator
+                self._active_recorder = recorder
+                self._active_simulator = simulator
+
+            engine = RaceEngine(
+                source=source,
+                detector=detector,
+                controller=switchable,
+                actuator=actuator,
+                renderer=renderer,
+                recorder=recorder,
+                live_frame_timeout_sec=0.75,
+                stop_condition=self._stop_event.is_set,
+                close_source=True,
+                close_actuator=True,
+            )
+            engine.run(reset_source=config.mode != "live")
+
+            with self._lock:
+                if self._state == "RUNNING":
+                    self._state = "STOPPED"
+        except RCControlError as exc:
+            with self._lock:
+                self._state = "ERROR"
+                self._error_message = str(exc)
+        except Exception as exc:
+            with self._lock:
+                self._state = "ERROR"
+                self._error_message = f"{type(exc).__name__}: {exc}"
+        finally:
+            if recorder is not None:
+                try:
+                    recorder.finalize()
+                except Exception:
+                    pass
+            if actuator is not None:
+                try:
+                    actuator.emergency_stop()
+                except Exception:
+                    pass
+                try:
+                    actuator.close()
+                except Exception:
+                    pass
+            if source is not None and source is not actuator:
+                try:
+                    source.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._active_controller = None
+                self._active_actuator = None
+                self._active_recorder = None
+                self._active_simulator = None
+
+    def _on_recording_dir_change(self, path_str: str | None) -> None:
+        with self._lock:
+            self._recording_dir = path_str
+
+    def _on_frame(
+        self,
+        overlay: np.ndarray,
+        frame: FramePacket,
+        lane: LaneGeometry | None,
+        command: ControlCommand,
+    ) -> None:
+        """Publish the latest annotated JPEG frame and update live telemetry."""
+        jpeg = encode_jpeg(overlay)
+        now = time.monotonic()
+        with self._frame_cond:
+            if self._last_frame_wall is not None:
+                dt = max(1e-6, now - self._last_frame_wall)
+                inst_fps = 1.0 / dt
+                self._fps = inst_fps if self._fps <= 0.0 else (0.8 * self._fps + 0.2 * inst_fps)
+            if self._last_frame_index is not None and frame.frame_index > self._last_frame_index + 1:
+                self._dropped_frames += frame.frame_index - self._last_frame_index - 1
+
+            self._last_frame_index = frame.frame_index
+            self._last_frame_wall = now
+            self._frame_index = frame.frame_index
+            if lane is not None:
+                self._lateral_offset = lane.lateral_offset
+                self._confidence = lane.confidence
+            self._wheel = command.wheel
+            self._speed = command.speed
+            if self._active_simulator is not None:
+                sim_state = self._active_simulator.state
+                self._off_track_frames = sim_state.off_track_frames
+                self._laps_completed = sim_state.laps_completed
+
+            if jpeg is not None:
+                self._latest_jpeg = jpeg
+                self._frame_seq += 1
+                self._frame_cond.notify_all()
