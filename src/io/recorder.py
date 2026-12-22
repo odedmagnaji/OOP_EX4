@@ -6,6 +6,9 @@ import csv
 from datetime import datetime
 import math
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 from typing import TextIO
 
 import cv2
@@ -30,6 +33,7 @@ class RaceSessionRecorder(TelemetrySink):
     """
 
     CSV_HEADERS: tuple[str, str, str, str] = ("time", "frame", "wheel", "speed")
+    _verified_fourccs: set[str] = set()
 
     def __init__(
         self,
@@ -38,7 +42,7 @@ class RaceSessionRecorder(TelemetrySink):
         frame_size: tuple[int, int],
         output_dir: str | Path | None = None,
         run_id: str | None = None,
-        fourcc: str = "mp4v",
+        fourcc: str = "avc1",
     ) -> None:
         """Create the run directory and open synchronized video and CSV writers."""
         if (
@@ -90,6 +94,7 @@ class RaceSessionRecorder(TelemetrySink):
         self._original_path: Path = self._run_dir / "original.mp4"
         self._overlay_path: Path = self._run_dir / "overlay.mp4"
         self._csv_path: Path = self._run_dir / "telemetry.csv"
+        self._fourcc: str = self._select_verified_fourcc(fourcc)
 
         self._original_writer: cv2.VideoWriter | None = None
         self._overlay_writer: cv2.VideoWriter | None = None
@@ -97,14 +102,15 @@ class RaceSessionRecorder(TelemetrySink):
         self._csv_writer: csv.writer[str] | None = None
 
         try:
-            codec = cv2.VideoWriter_fourcc(*fourcc)
+            codec = cv2.VideoWriter_fourcc(*self._fourcc)
             original_writer = cv2.VideoWriter(
                 str(self._original_path), codec, self._fps, self._frame_size
             )
             self._original_writer = original_writer
             if not original_writer.isOpened():
                 raise MediaIOError(
-                    f"Failed to open VideoWriter for {self._original_path} with codec {fourcc!r}."
+                    f"Failed to open VideoWriter for {self._original_path} with "
+                    f"codec {self._fourcc!r}."
                 )
 
             overlay_writer = cv2.VideoWriter(
@@ -113,7 +119,8 @@ class RaceSessionRecorder(TelemetrySink):
             self._overlay_writer = overlay_writer
             if not overlay_writer.isOpened():
                 raise MediaIOError(
-                    f"Failed to open VideoWriter for {self._overlay_path} with codec {fourcc!r}."
+                    f"Failed to open VideoWriter for {self._overlay_path} with "
+                    f"codec {self._fourcc!r}."
                 )
 
             self._csv_file = self._csv_path.open("w", encoding="utf-8", newline="")
@@ -166,6 +173,11 @@ class RaceSessionRecorder(TelemetrySink):
     def frame_size(self) -> tuple[int, int]:
         """Configured output video frame size ``(width, height)``."""
         return self._frame_size
+
+    @property
+    def fourcc(self) -> str:
+        """Verified video codec tag selected for the MP4 outputs."""
+        return self._fourcc
 
     @property
     def is_finalized(self) -> bool:
@@ -311,6 +323,7 @@ class RaceSessionRecorder(TelemetrySink):
         if self._recorded_frames > 0:
             for path in (self._original_path, self._overlay_path):
                 try:
+                    self._apply_faststart(path)
                     self._verify_video(path)
                 except BaseException as exc:
                     errors.append(exc)
@@ -319,6 +332,143 @@ class RaceSessionRecorder(TelemetrySink):
             details = "; ".join(str(error) for error in errors)
             error = MediaIOError(f"Failed to finalize synchronized recording: {details}")
             raise error from errors[0]
+
+    def _select_verified_fourcc(self, preferred: str) -> str:
+        """Select a codec only after encoding and decoding a representative MP4."""
+        if not isinstance(preferred, str) or len(preferred) != 4 or not preferred.isascii():
+            raise ConfigurationError(
+                f"fourcc must be a 4-character codec string, got {preferred!r}."
+            )
+        candidates = tuple(dict.fromkeys((preferred, "avc1", "H264", "mp4v")))
+        for candidate in candidates:
+            if candidate in self._verified_fourccs or self._probe_fourcc(candidate):
+                self._verified_fourccs.add(candidate)
+                return candidate
+        raise MediaIOError(
+            "No supported MP4 codec passed runtime encode/decode verification "
+            f"(tried {', '.join(candidates)})."
+        )
+
+    def _probe_fourcc(self, fourcc: str) -> bool:
+        """Encode and decode four frames to reject writers that only open nominally."""
+        try:
+            temp_handle = tempfile.NamedTemporaryFile(
+                suffix=".mp4", dir=self._run_dir, delete=False
+            )
+        except OSError as exc:
+            raise MediaIOError(
+                f"Failed to create a codec verification file in {self._run_dir}."
+            ) from exc
+        probe_path = Path(temp_handle.name)
+        try:
+            temp_handle.close()
+        except OSError as exc:
+            try:
+                probe_path.unlink()
+            except FileNotFoundError:
+                pass
+            raise MediaIOError(
+                f"Failed to close codec verification file {probe_path}."
+            ) from exc
+        writer: cv2.VideoWriter | None = None
+        capture: cv2.VideoCapture | None = None
+        try:
+            writer = cv2.VideoWriter(
+                str(probe_path),
+                cv2.VideoWriter_fourcc(*fourcc),
+                self._fps,
+                self._frame_size,
+            )
+            if not writer.isOpened():
+                return False
+            width, height = self._frame_size
+            for index in range(4):
+                image = np.full(
+                    (height, width, 3), 40 + index * 50, dtype=np.uint8
+                )
+                writer.write(image)
+            writer.release()
+            writer = None
+
+            capture = cv2.VideoCapture(str(probe_path))
+            if not capture.isOpened():
+                return False
+            reported_fourcc = int(capture.get(cv2.CAP_PROP_FOURCC))
+            reported_tag = "".join(
+                chr((reported_fourcc >> (8 * index)) & 0xFF) for index in range(4)
+            ).lower()
+            expected_tags = (
+                ("avc1", "h264")
+                if fourcc.lower() in ("avc1", "h264")
+                else (fourcc.lower(), "fmp4")
+            )
+            if reported_tag not in expected_tags:
+                return False
+            actual_fps = float(capture.get(cv2.CAP_PROP_FPS))
+            if not math.isclose(actual_fps, self._fps, rel_tol=0.0, abs_tol=0.1):
+                return False
+            decoded_frames = 0
+            while True:
+                ok, image = capture.read()
+                if not ok or image is None:
+                    break
+                if (image.shape[1], image.shape[0]) != self._frame_size:
+                    return False
+                decoded_frames += 1
+            return decoded_frames == 4
+        except cv2.error:
+            return False
+        finally:
+            if capture is not None:
+                capture.release()
+            if writer is not None:
+                writer.release()
+            try:
+                probe_path.unlink()
+            except FileNotFoundError:
+                pass
+
+    @staticmethod
+    def _apply_faststart(path: Path) -> None:
+        """Move MP4 metadata to the front when the system ffmpeg CLI is available."""
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            return
+        faststart_path = path.with_name(f"{path.stem}.faststart{path.suffix}")
+        try:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(path),
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(faststart_path),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            faststart_path.replace(path)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            details = (
+                exc.stderr
+                if isinstance(exc, subprocess.CalledProcessError)
+                and exc.stderr
+                else str(exc)
+            )
+            raise MediaIOError(
+                f"Failed to apply MP4 faststart to {path}: {details}"
+            ) from exc
+        finally:
+            try:
+                faststart_path.unlink()
+            except FileNotFoundError:
+                pass
 
     def _verify_video(self, path: Path) -> None:
         capture: cv2.VideoCapture | None = None
@@ -334,6 +484,20 @@ class RaceSessionRecorder(TelemetrySink):
             ):
                 raise MediaIOError(
                     f"Recorded video {path} has FPS {actual_fps}, expected {self._fps}."
+                )
+            reported_fourcc = int(capture.get(cv2.CAP_PROP_FOURCC))
+            reported_tag = "".join(
+                chr((reported_fourcc >> (8 * index)) & 0xFF) for index in range(4)
+            ).lower()
+            expected_tags = (
+                ("avc1", "h264")
+                if self._fourcc.lower() in ("avc1", "h264")
+                else (self._fourcc.lower(), "fmp4")
+            )
+            if reported_tag not in expected_tags:
+                raise MediaIOError(
+                    f"Recorded video {path} uses codec {reported_tag!r}; "
+                    f"expected {self._fourcc!r}."
                 )
 
             expected_w, expected_h = self._frame_size

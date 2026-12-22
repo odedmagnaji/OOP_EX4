@@ -34,12 +34,11 @@ def _validate_non_negative(value: float, name: str) -> float:
 
 
 class PurePursuitController(DrivingController):
-    """Geometric Pure Pursuit controller operating on BEV centerline points.
+    """Pure Pursuit controller using calibrated BEV scale and Ackermann steering.
 
-    Selects a target lookahead point along ``lane.centerline_points`` relative
-    to the ego reference at bottom-center ``(image_width / 2, image_height - 1)``,
-    computes the circular arc curvature ``kappa = 2 * dx / L_d^2``, and maps
-    it to bounded steering ``wheel`` and adaptive forward ``speed`` (no reverse).
+    Centerline coordinates are interpreted as BEV pixels, with the ego at the
+    bottom-center. The lane is converted to meters before computing
+    ``kappa = 2 * x_target / L_d**2`` and ``delta = atan(wheelbase * kappa)``.
     """
 
     def __init__(
@@ -47,17 +46,47 @@ class PurePursuitController(DrivingController):
         *,
         image_width: float = 240.0,
         image_height: float = 240.0,
+        meters_per_pixel: float = 0.13 / 58.5,
+        wheelbase_m: float = 0.044,
+        max_steering_rad: float = math.radians(19.0),
         lookahead_ratio: float = 0.50,
-        steering_gain: float = 35.0,
         min_speed: float = 20.0,
         max_speed: float = 85.0,
-        curvature_speed_gain: float = 1.2,
+        curvature_speed_gain: float = 0.35,
         min_confidence: float = 0.2,
         low_confidence_speed: float = 15.0,
     ) -> None:
-        """Initialize geometric lookahead and adaptive speed parameters."""
+        """Initialize the calibrated geometry, steering limit, and speed limits.
+
+        Args:
+            image_width: Width of the BEV image in pixels.
+            image_height: Height of the BEV image in pixels.
+            meters_per_pixel: Physical scale of the BEV image in meters per pixel.
+            wheelbase_m: Calibrated front-to-rear axle distance in meters.
+            max_steering_rad: Maximum absolute front-wheel angle in radians.
+            lookahead_ratio: Lookahead distance as a fraction of BEV image height.
+            min_speed: Minimum forward throttle when lane confidence is adequate.
+            max_speed: Maximum forward throttle.
+            curvature_speed_gain: Speed penalty multiplier per inverse meter of curvature.
+            min_confidence: Confidence below which steering is centered for safety.
+            low_confidence_speed: Maximum throttle used below ``min_confidence``.
+
+        Raises:
+            ConfigurationError: If a dimension, scale, angle, or speed is invalid.
+        """
         self._image_width: float = _validate_positive(image_width, "image_width")
         self._image_height: float = _validate_positive(image_height, "image_height")
+        self._meters_per_pixel: float = _validate_positive(
+            meters_per_pixel, "meters_per_pixel"
+        )
+        self._wheelbase_m: float = _validate_positive(wheelbase_m, "wheelbase_m")
+        self._max_steering_rad: float = _validate_positive(
+            max_steering_rad, "max_steering_rad"
+        )
+        if self._max_steering_rad >= math.pi / 2.0:
+            raise ConfigurationError(
+                f"max_steering_rad must be < pi/2, got {self._max_steering_rad}."
+            )
 
         ratio = _validate_positive(lookahead_ratio, "lookahead_ratio")
         if ratio > 1.0:
@@ -65,7 +94,6 @@ class PurePursuitController(DrivingController):
                 f"lookahead_ratio must be in (0.0, 1.0], got {lookahead_ratio}."
             )
         self._lookahead_ratio: float = ratio
-        self._steering_gain: float = _validate_positive(steering_gain, "steering_gain")
 
         self._min_speed: float = _validate_non_negative(min_speed, "min_speed")
         self._max_speed: float = _validate_non_negative(max_speed, "max_speed")
@@ -134,24 +162,27 @@ class PurePursuitController(DrivingController):
                 timestamp_sec=ts,
             )
 
-        target_x, target_y = self._select_lookahead_point(lane.centerline_points)
-
-        x_ego = self._image_width / 2.0
-        y_ego = max(1.0, self._image_height - 1.0)
-
-        lateral_dx = target_x - x_ego
-        forward_dy = max(1.0, y_ego - target_y)
-        lookahead_dist = max(1.0, math.hypot(lateral_dx, forward_dy))
-
-        # Dimensionless Pure Pursuit curvature: kappa_norm = 2 * dx * H / L_d^2
-        kappa_norm = (2.0 * lateral_dx * self._image_height) / (
-            lookahead_dist * lookahead_dist
+        target_x_m, target_y_m = self._select_lookahead_point(
+            lane.centerline_points
         )
 
-        wheel = 50.0 + self._steering_gain * kappa_norm
+        lookahead_dist_m = max(
+            self._meters_per_pixel, math.hypot(target_x_m, target_y_m)
+        )
+        curvature_m_inv = 2.0 * target_x_m / (lookahead_dist_m * lookahead_dist_m)
+        steering_rad = math.atan(self._wheelbase_m * curvature_m_inv)
+        steering_rad = min(
+            self._max_steering_rad,
+            max(-self._max_steering_rad, steering_rad),
+        )
+        wheel = 50.0 + 50.0 * steering_rad / self._max_steering_rad
 
         speed_span = self._max_speed - self._min_speed
-        penalty = min(1.0, self._curvature_speed_gain * abs(kappa_norm))
+        penalty = min(
+            1.0,
+            self._curvature_speed_gain * abs(curvature_m_inv)
+            + (1.0 - lane.confidence),
+        )
         adaptive_speed = self._max_speed - penalty * speed_span
 
         return ControlCommand.clamped(
@@ -161,18 +192,22 @@ class PurePursuitController(DrivingController):
             timestamp_sec=ts,
         )
 
-    def _select_lookahead_point(self, centerline_points: np.ndarray) -> tuple[float, float]:
-        """Select the centerline point closest to the configured lookahead distance."""
+    def _select_lookahead_point(
+        self, centerline_points: np.ndarray
+    ) -> tuple[float, float]:
+        """Select the centerline point nearest the configured lookahead in meters."""
         x_ego = self._image_width / 2.0
         y_ego = max(1.0, self._image_height - 1.0)
-        desired_dist = self._lookahead_ratio * self._image_height
+        desired_dist_m = (
+            self._lookahead_ratio * self._image_height * self._meters_per_pixel
+        )
 
-        dx = centerline_points[:, 0] - x_ego
-        dy = y_ego - centerline_points[:, 1]
-        dists = np.hypot(dx, dy)
+        dx_m = (centerline_points[:, 0] - x_ego) * self._meters_per_pixel
+        dy_m = (y_ego - centerline_points[:, 1]) * self._meters_per_pixel
+        distances_m = np.hypot(dx_m, dy_m)
 
-        best_idx = int(np.argmin(np.abs(dists - desired_dist)))
+        best_idx = int(np.argmin(np.abs(distances_m - desired_dist_m)))
         return (
-            float(centerline_points[best_idx, 0]),
-            float(centerline_points[best_idx, 1]),
+            float(dx_m[best_idx]),
+            float(dy_m[best_idx]),
         )

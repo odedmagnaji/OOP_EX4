@@ -72,11 +72,20 @@ class RaceEngine:
         renderer: FrameRenderer | None = None,
         recorder: TelemetrySink | None = None,
         max_frames: int | None = None,
+        live_frame_timeout_sec: float = 0.75,
         stop_condition: Callable[[], bool] | None = None,
         close_source: bool = True,
         close_actuator: bool = True,
     ) -> None:
-        """Wire pipeline components for an autonomous run."""
+        """Wire pipeline components for an autonomous run.
+
+        Args:
+            live_frame_timeout_sec: Wall-clock interval to tolerate an empty,
+                still-live source before safely ending the run.
+
+        Raises:
+            ConfigurationError: If components or run limits violate the pipeline contract.
+        """
         if not isinstance(source, FrameSource):
             raise ConfigurationError("source must be an instance of FrameSource.")
         if not isinstance(detector, LaneDetector):
@@ -121,6 +130,15 @@ class RaceEngine:
             raise ConfigurationError(
                 f"max_frames must be a positive integer or None, got {max_frames}."
             )
+        if (
+            isinstance(live_frame_timeout_sec, bool)
+            or not isinstance(live_frame_timeout_sec, (int, float))
+            or not math.isfinite(float(live_frame_timeout_sec))
+            or float(live_frame_timeout_sec) <= 0.0
+        ):
+            raise ConfigurationError(
+                "live_frame_timeout_sec must be finite and > 0.0."
+            )
         if not isinstance(close_source, bool) or not isinstance(close_actuator, bool):
             raise ConfigurationError("close_source and close_actuator must be bool values.")
         if stop_condition is not None and not callable(stop_condition):
@@ -133,6 +151,7 @@ class RaceEngine:
         self._renderer: FrameRenderer | None = renderer
         self._recorder: TelemetrySink | None = recorder
         self._max_frames: int | None = max_frames
+        self._live_frame_timeout_sec: float = float(live_frame_timeout_sec)
         self._stop_condition: Callable[[], bool] | None = stop_condition
         self._close_source: bool = close_source
         self._close_actuator: bool = close_actuator
@@ -148,6 +167,7 @@ class RaceEngine:
         emergency_stop_called = False
         last_frame: FramePacket | None = None
         primary_error: BaseException | None = None
+        live_empty_since: float | None = None
 
         wall_start = time.perf_counter()
         try:
@@ -178,11 +198,15 @@ class RaceEngine:
                         and self._source.is_live
                         and not self._source.stream_finished
                     ):
-                        if self._source.is_stale:
+                        now = time.monotonic()
+                        if live_empty_since is None:
+                            live_empty_since = now
+                        elif now - live_empty_since >= self._live_frame_timeout_sec:
                             break
                         time.sleep(0.001)
                         continue
                     break
+                live_empty_since = None
                 last_frame = original_frame
 
                 lane = self._detector.detect(original_frame)

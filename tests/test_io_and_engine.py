@@ -275,6 +275,7 @@ class TestVideoSourceAndNullActuator:
         assert video_source.is_open is False
         assert capture.release_calls == 1
 
+        monkeypatch.undo()
         recorder = RaceSessionRecorder(
             fps=30.0, frame_size=(320, 240), output_dir=tmp_path / "context"
         )
@@ -359,6 +360,31 @@ class TestRaceSessionRecorder:
         assert fields == ["time", "frame", "wheel", "speed"]
         assert rows == [{"time": "1.0", "frame": "0", "wheel": "50.0", "speed": "40.0"}]
 
+    def test_context_manager_finalizes_and_decodes_after_exception(
+        self, tmp_path: Path
+    ) -> None:
+        recorder = RaceSessionRecorder(
+            fps=20.0, frame_size=(64, 48), output_dir=tmp_path / "interrupted"
+        )
+        image = np.full((48, 64, 3), 90, dtype=np.uint8)
+        frame = FramePacket(image=image, frame_index=0, timestamp_sec=0.0)
+        command = ControlCommand(
+            wheel=50.0, speed=40.0, frame_index=0, timestamp_sec=0.0
+        )
+
+        with pytest.raises(RuntimeError, match="interrupted recording"):
+            with recorder:
+                recorder.record_frame(frame, image.copy(), command)
+                raise RuntimeError("interrupted recording")
+
+        assert recorder.is_finalized is True
+        assert recorder.recorded_frames == 1
+        for path in (recorder.original_video_path, recorder.overlay_video_path):
+            frame_count, fps, decoded = _count_video_frames_and_fps(path)
+            assert frame_count == 1
+            assert fps == pytest.approx(20.0, abs=0.1)
+            assert decoded.shape == (48, 64, 3)
+
     @pytest.mark.parametrize(
         ("recorder_fps", "recorder_size"),
         [(25.0, (320, 240)), (30.0, (640, 480))],
@@ -390,6 +416,121 @@ class TestRaceSessionRecorder:
 
 
 class TestRaceEngineEndToEnd:
+    def test_live_stale_frame_is_skipped_when_stream_recovers(self) -> None:
+        class IntermittentLiveSource(OpenCVVideoSource):
+            def __init__(self) -> None:
+                self._frames: list[FramePacket | None] = [
+                    None,
+                    FramePacket(
+                        image=np.zeros((240, 320, 3), dtype=np.uint8),
+                        frame_index=0,
+                        timestamp_sec=0.0,
+                        source_id="live-test",
+                    ),
+                    None,
+                ]
+                self._frame_index = 0
+                self._finished = False
+
+            @property
+            def fps(self) -> float:
+                return 20.0
+
+            @property
+            def frame_size(self) -> tuple[int, int]:
+                return (320, 240)
+
+            @property
+            def is_live(self) -> bool:
+                return True
+
+            @property
+            def stream_finished(self) -> bool:
+                return self._finished
+
+            @property
+            def is_stale(self) -> bool:
+                return True
+
+            def read_frame(self) -> FramePacket | None:
+                if self._frame_index >= len(self._frames):
+                    self._finished = True
+                    return None
+                frame = self._frames[self._frame_index]
+                self._frame_index += 1
+                if self._frame_index == len(self._frames):
+                    self._finished = True
+                return frame
+
+            def reset(self) -> None:
+                self._frame_index = 0
+                self._finished = False
+
+            def close(self) -> None:
+                self._finished = True
+
+        source = IntermittentLiveSource()
+        detector, _, _ = _build_vision_and_control()
+        result = RaceEngine(
+            source=source,
+            detector=detector,
+            controller=PIDLaneController(),
+            actuator=NullActuator(),
+            live_frame_timeout_sec=0.05,
+        ).run()
+
+        assert result.metrics.total_frames == 1
+        assert result.emergency_stop_called is True
+
+    def test_persistent_live_emptiness_stops_after_configured_timeout(self) -> None:
+        class EmptyLiveSource(OpenCVVideoSource):
+            def __init__(self) -> None:
+                self._finished = False
+
+            @property
+            def fps(self) -> float:
+                return 20.0
+
+            @property
+            def frame_size(self) -> tuple[int, int]:
+                return (320, 240)
+
+            @property
+            def is_live(self) -> bool:
+                return True
+
+            @property
+            def stream_finished(self) -> bool:
+                return self._finished
+
+            @property
+            def is_stale(self) -> bool:
+                return True
+
+            def read_frame(self) -> FramePacket | None:
+                return None
+
+            def reset(self) -> None:
+                self._finished = False
+
+            def close(self) -> None:
+                self._finished = True
+
+        source = EmptyLiveSource()
+        actuator = NullActuator()
+        detector, _, _ = _build_vision_and_control()
+        result = RaceEngine(
+            source=source,
+            detector=detector,
+            controller=PIDLaneController(),
+            actuator=actuator,
+            live_frame_timeout_sec=0.01,
+        ).run()
+
+        assert result.metrics.total_frames == 0
+        assert result.emergency_stop_called is True
+        assert actuator.last_command == ControlCommand.stop()
+
     def test_simulator_run_saves_sample_run_and_replays_from_video(
         self, tmp_path: Path
     ) -> None:
