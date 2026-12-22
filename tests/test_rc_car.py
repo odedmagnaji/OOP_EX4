@@ -73,18 +73,29 @@ class _FakeVideoCapture:
         self.closed = True
 
 
+class _FakeLiveVideoCapture(_FakeVideoCapture):
+    def __init__(self, frames: list[np.ndarray]) -> None:
+        super().__init__()
+        self._frames = frames
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if not self._frames:
+            return (False, None)
+        return (True, self._frames.pop(0))
+
+
 class TestTechFPVCarConfig:
     def test_default_config_is_valid_and_frozen(self) -> None:
         cfg = TechFPVCarConfig()
         assert cfg.car_ip == "172.16.11.1"
         assert cfg.control_port == 23458
         assert cfg.rtsp_url == "rtsp://172.16.11.1/live/ch00_1"
-        assert cfg.steering_center == 0x80
+        assert cfg.steering_center == 0x70
         assert cfg.steering_min == 0x40
         assert cfg.steering_max == 0xC0
         assert cfg.invert_steering is False
         assert cfg.throttle_stop == 0x80
-        assert cfg.throttle_max_forward == 0x8A
+        assert cfg.throttle_max_forward == 160
         assert cfg.invert_throttle is False
         assert cfg.heartbeat_interval_sec == pytest.approx(0.05)
         assert cfg.stop_burst_count == 10
@@ -160,6 +171,37 @@ class TestTechFPVPacketBuilder:
         s_max, _ = builder.command_to_bytes(ControlCommand(wheel=100.0, speed=0.0))
         assert s_min == 0x44
         assert s_max == 0xC4
+
+    def test_default_trim_maps_full_steering_safely_around_neutral(self) -> None:
+        cfg = TechFPVCarConfig()
+        builder = TechFPVPacketBuilder(cfg)
+        left, _ = builder.command_to_bytes(ControlCommand(wheel=0.0, speed=0.0))
+        neutral, _ = builder.command_to_bytes(ControlCommand(wheel=50.0, speed=0.0))
+        right, _ = builder.command_to_bytes(ControlCommand(wheel=100.0, speed=0.0))
+        left_half, _ = builder.command_to_bytes(
+            ControlCommand(wheel=25.0, speed=0.0)
+        )
+        right_half, _ = builder.command_to_bytes(
+            ControlCommand(wheel=75.0, speed=0.0)
+        )
+
+        assert neutral == 112
+        assert (
+            cfg.steering_min
+            <= left
+            < left_half
+            < neutral
+            < right_half
+            < right
+            <= cfg.steering_max
+        )
+        assert neutral - left == 48
+        assert right - neutral == 80
+        assert left == cfg.steering_min
+        assert right == cfg.steering_max
+        assert (left_half - left) / (neutral - left) == pytest.approx(0.5)
+        assert (right_half - neutral) / (right - neutral) == pytest.approx(0.5)
+        assert all(0 <= value <= 255 for value in (left, neutral, right))
 
     def test_asymmetric_steering_trim_hits_exact_endpoints(self) -> None:
         cfg = TechFPVCarConfig(
@@ -386,6 +428,90 @@ class TestOpenCVVideoSourceBufferSize:
             pass
         assert captures[1].set_calls == [(cv2.CAP_PROP_BUFFERSIZE, 1)]
 
+    @staticmethod
+    def _wait_until_stream_finished(source: OpenCVVideoSource) -> None:
+        deadline = time.monotonic() + 1.0
+        while not source.stream_finished and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert source.stream_finished
+
+    def test_live_latest_frame_is_returned_while_fresh(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        capture = _FakeLiveVideoCapture(
+            [
+                np.zeros((48, 64, 3), dtype=np.uint8),
+                np.full((48, 64, 3), 255, dtype=np.uint8),
+            ]
+        )
+        monkeypatch.setattr("src.io.video_source.cv2.VideoCapture", lambda _: capture)
+
+        with OpenCVVideoSource("rtsp://example/live") as source:
+            self._wait_until_stream_finished(source)
+            packet = source.read_frame()
+
+            assert source.is_live is True
+            assert source.max_frame_age_sec == pytest.approx(0.150)
+            assert packet is not None
+            assert packet.frame_index == 1
+            assert np.all(packet.image == 255)
+            assert source.read_frame() is None
+
+    def test_live_latest_frame_is_dropped_when_stale(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        capture = _FakeLiveVideoCapture([np.zeros((48, 64, 3), dtype=np.uint8)])
+        monkeypatch.setattr("src.io.video_source.cv2.VideoCapture", lambda _: capture)
+
+        with OpenCVVideoSource(
+            "rtsp://example/live", max_frame_age_sec=0.01
+        ) as source:
+            self._wait_until_stream_finished(source)
+            time.sleep(0.02)
+
+            assert source.is_stale is True
+            assert source.read_frame() is None
+
+    def test_disabled_age_filter_and_offline_file_bypass(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        live_capture = _FakeLiveVideoCapture(
+            [np.zeros((48, 64, 3), dtype=np.uint8)]
+        )
+        monkeypatch.setattr(
+            "src.io.video_source.cv2.VideoCapture", lambda _: live_capture
+        )
+        with OpenCVVideoSource(
+            "rtsp://example/live", max_frame_age_sec=None
+        ) as source:
+            self._wait_until_stream_finished(source)
+            time.sleep(0.02)
+            assert source.is_stale is False
+            assert source.read_frame() is not None
+
+        video_path = tmp_path / "offline.mp4"
+        video_path.touch()
+        file_capture = _FakeLiveVideoCapture(
+            [np.zeros((48, 64, 3), dtype=np.uint8)]
+        )
+        monkeypatch.setattr(
+            "src.io.video_source.cv2.VideoCapture", lambda _: file_capture
+        )
+        with OpenCVVideoSource(video_path, max_frame_age_sec=0.0) as source:
+            assert source.is_live is False
+            assert source.read_frame() is not None
+
+    @pytest.mark.parametrize("max_age", [-0.01, float("nan"), float("inf"), True])
+    def test_invalid_max_frame_age_is_rejected(
+        self, max_age: float
+    ) -> None:
+        with pytest.raises(ConfigurationError, match="max_frame_age_sec"):
+            OpenCVVideoSource(
+                "rtsp://example/live", max_frame_age_sec=max_age
+            )
+
 
 class TestProbeCLI:
     def test_cli_defaults_and_explicit_hex_throttle(self) -> None:
@@ -393,9 +519,11 @@ class TestProbeCLI:
         assert defaults.ip == "172.16.11.1"
         assert defaults.port == 23458
         assert defaults.rtsp == "rtsp://172.16.11.1/live/ch00_1"
-        assert defaults.trim == 0
-        assert defaults.max_throttle == 0x8A
+        assert defaults.trim == -16
+        assert defaults.max_throttle == 160
+        assert defaults.max_frame_age_sec == pytest.approx(0.150)
         assert parse_args(["--max-throttle", "0x89"]).max_throttle == 0x89
+        assert parse_args(["--max-frame-age-sec", "none"]).max_frame_age_sec is None
 
     @pytest.mark.parametrize(
         "arguments",
@@ -406,6 +534,7 @@ class TestProbeCLI:
             ["--record-sec", "-1"],
             ["--record-sec", "nan"],
             ["--record-sec", "inf"],
+            ["--max-frame-age-sec", "-0.01"],
             ["--port", "0"],
             ["--port", "65536"],
             ["--ip", " "],

@@ -37,6 +37,7 @@ class ProbeOptions:
     invert_throttle: bool
     trim: int
     max_throttle: int
+    max_frame_age_sec: float | None
 
 
 def _parse_trim(value: str) -> int:
@@ -72,6 +73,18 @@ def _parse_duration(value: str) -> float:
     if not math.isfinite(duration) or duration < 0.0:
         raise argparse.ArgumentTypeError("duration must be finite and >= 0.")
     return duration
+
+
+def _parse_max_frame_age(value: str) -> float | None:
+    """Parse a live-frame age limit, or ``none`` to disable stale filtering."""
+    if value.strip().lower() in ("none", "off"):
+        return None
+    try:
+        return _parse_duration(value)
+    except argparse.ArgumentTypeError as exc:
+        raise argparse.ArgumentTypeError(
+            "max frame age must be finite and >= 0, or 'none'."
+        ) from exc
 
 
 def _parse_port(value: str) -> int:
@@ -158,14 +171,20 @@ def parse_args(argv: list[str] | None = None) -> ProbeOptions:
     parser.add_argument(
         "--trim",
         type=_parse_trim,
-        default=0,
+        default=-16,
         help="Steering center trim offset around 0x80 (e.g. -10..10).",
     )
     parser.add_argument(
         "--max-throttle",
         type=_parse_byte,
-        default=0x8A,
-        help="Maximum forward throttle byte (default 0x8A = 138).",
+        default=160,
+        help="Maximum forward throttle byte (default 160).",
+    )
+    parser.add_argument(
+        "--max-frame-age-sec",
+        type=_parse_max_frame_age,
+        default=0.150,
+        help="Drop stale live frames older than this; use 'none' to disable (default 0.150).",
     )
     parsed = parser.parse_args(argv)
     try:
@@ -192,6 +211,7 @@ def parse_args(argv: list[str] | None = None) -> ProbeOptions:
         invert_throttle=parsed.invert_throttle,
         trim=parsed.trim,
         max_throttle=parsed.max_throttle,
+        max_frame_age_sec=parsed.max_frame_age_sec,
     )
 
 
@@ -219,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg.rtsp_url,
             fallback_fps=20.0,
             buffer_size=1,
+            max_frame_age_sec=args.max_frame_age_sec,
         )
         print(
             f"[probe] Connected RTSP={cfg.rtsp_url} "
@@ -250,6 +271,20 @@ def main(argv: list[str] | None = None) -> int:
         while True:
             packet = source.read_frame()
             if packet is None:
+                if source.is_live and not source.stream_finished:
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), ord("Q"), 27):
+                        break
+                    if source.is_stale:
+                        print(
+                            "[probe] Live stream stale beyond the configured age; "
+                            "stopping safely."
+                        )
+                        if actuator is not None:
+                            actuator.emergency_stop()
+                        break
+                    time.sleep(0.001)
+                    continue
                 print("[probe] Video stream ended or lost; stopping safely.")
                 break
 

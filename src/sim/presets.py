@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 from src.control.pid import PIDLaneController
+from src.core.exceptions import ConfigurationError
 from src.geom.kinematics import BicycleKinematicsModel
 from src.geom.lane_math import LaneMath
 from src.geom.perspective import PerspectiveTransformer
@@ -15,22 +17,29 @@ from src.vision.preprocessor import LaneImagePreprocessor
 
 @dataclass(frozen=True, slots=True)
 class TechFPVSimProfile:
-    """Simulation profile with measured car dimensions and approximate optics."""
+    """Simulation profile with measured car dimensions and approximate optics.
+
+    The simulator retains its stable 20 FPS cadence; hardware measurements suggest
+    25 FPS, a 0.534 horizon ratio, +2.4-degree pitch, 95-degree pinhole HFOV
+    (about 113 degrees real), and 168/196 ms p50/p95 latency.
+    """
 
     frame_width: int = 1280
     frame_height: int = 720
     fps: float = 20.0
-    # Approximate optical and projection parameters pending physical calibration.
+    # Keep simulator projection stable; hardware optical hints are documented above.
     fov_deg: float = 120.0
     near_dist_m: float = 0.04
     far_dist_m: float = 0.24
     half_fov_width_m: float = 0.16
     # Measured physical dimensions converted from millimeters to meters.
-    wheelbase_m: float = 0.04
+    wheelbase_m: float = 0.044
     car_width_m: float = 0.03
     car_length_m: float = 0.07
-    camera_height_m: float = 0.04
-    # Approximate camera/lens values pending calibration against physical hardware.
+    camera_height_m: float = 0.032
+    camera_forward_offset_m: float = 0.036
+    max_steering_deg: float = 19.0
+    # Do not apply the measured pitch to FPVCameraRenderer until projection is calibrated.
     camera_pitch_deg: float = 18.0
     barrel_k1: float = 0.0
 
@@ -53,7 +62,8 @@ class LabControlProfile:
     dst_margin_ratio: float = 0.20
     lane_width_m: float = 0.13
     half_fov_width_m: float = 0.16
-    max_steering_rad: float = 0.96
+    max_steering_rad: float = math.radians(19.0)
+    lookahead_ratio: float = 0.78
     max_speed_mps: float = 0.32
     steering_tau_sec: float = 0.015
     speed_tau_sec: float = 0.03
@@ -64,6 +74,19 @@ class LabControlProfile:
     kd: float = 2.0
     min_speed: float = 15.0
     max_speed: float = 55.0
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.lookahead_ratio, bool)
+            or not isinstance(self.lookahead_ratio, (int, float))
+            or not math.isfinite(float(self.lookahead_ratio))
+            or not 0.0 < float(self.lookahead_ratio) <= 1.0
+        ):
+            raise ConfigurationError(
+                f"lookahead_ratio must be finite and in (0.0, 1.0], "
+                f"got {self.lookahead_ratio}."
+            )
+        object.__setattr__(self, "lookahead_ratio", float(self.lookahead_ratio))
 
     @property
     def bev_lane_width_px(self) -> float:
@@ -103,7 +126,7 @@ def create_lab_pipeline(
         preprocessor,
         LaneMath(
             degree=2,
-            lookahead_ratio=0.78,
+            lookahead_ratio=cfg.lookahead_ratio,
             half_lane_width_px=lane_w_px * 0.85,
         ),
         window_margin_px=max(8, int(round(lane_w_px * 0.2))),

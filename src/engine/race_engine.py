@@ -173,6 +173,15 @@ class RaceEngine:
 
                 original_frame = self._source.read_frame()
                 if original_frame is None:
+                    if (
+                        isinstance(self._source, OpenCVVideoSource)
+                        and self._source.is_live
+                        and not self._source.stream_finished
+                    ):
+                        if self._source.is_stale:
+                            break
+                        time.sleep(0.001)
+                        continue
                     break
                 last_frame = original_frame
 
