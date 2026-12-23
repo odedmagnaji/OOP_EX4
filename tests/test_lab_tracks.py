@@ -359,6 +359,67 @@ class TestDarkOnLightVision:
         assert geometry.confidence > 0.8
         assert geometry.lateral_offset == pytest.approx(-1.0 / 3.0, abs=0.08)
 
+    def test_live_centerline_holds_and_bounds_hypothesis_switches(self) -> None:
+        identity = np.array(
+            [
+                [0.0, 0.0],
+                [239.0, 0.0],
+                [239.0, 239.0],
+                [0.0, 239.0],
+            ],
+            dtype=np.float32,
+        )
+        transformer = PerspectiveTransformer(identity, identity, (240, 240))
+        detector = ClassicalLaneDetector(
+            LaneImagePreprocessor(
+                transformer,
+                track_mode="dark_on_light",
+                edge_crop_ratio=0.0,
+            ),
+            LaneMath(degree=2, lookahead_ratio=0.9, half_lane_width_px=40.0),
+            window_margin_px=16,
+            min_lane_pixels=18,
+            lane_width_px=80.0,
+            min_lane_separation_px=36,
+            use_border_fusion=True,
+            continuity_max_jump_px=20.0,
+        )
+
+        road = np.full((240, 240, 3), (240, 240, 240), dtype=np.uint8)
+        cv2.line(road, (80, 0), (80, 239), (18, 18, 18), thickness=5)
+        cv2.line(road, (160, 0), (160, 239), (18, 18, 18), thickness=5)
+        for start_y in (0, 65, 130, 195):
+            cv2.line(
+                road,
+                (120, start_y),
+                (120, min(start_y + 52, 239)),
+                (18, 18, 18),
+                thickness=5,
+            )
+
+        def detect(image: np.ndarray, frame_index: int) -> float:
+            geometry = detector.detect(
+                FramePacket(
+                    image=image,
+                    frame_index=frame_index,
+                    timestamp_sec=frame_index / 30.0,
+                )
+            )
+            assert geometry.confidence > 0.0
+            return float(np.polyval(geometry.poly_coeffs, 0.9 * 239.0))
+
+        centers = [detect(road, 0)]
+        assert centers[0] == pytest.approx(120.0, abs=2.0)
+
+        alternate = np.full_like(road, (240, 240, 240))
+        cv2.line(alternate, (140, 0), (140, 239), (18, 18, 18), thickness=5)
+        cv2.line(alternate, (220, 0), (220, 239), (18, 18, 18), thickness=5)
+        centers.extend(detect(alternate, index) for index in (1, 2, 3, 4))
+
+        assert centers[1] == pytest.approx(centers[0], abs=2.0)
+        assert np.all(np.abs(np.diff(centers)) <= 20.0 + 1e-6)
+        assert centers[-1] == pytest.approx(180.0, abs=2.0)
+
     def test_border_fit_quality_penalizes_inconsistent_boundaries(self) -> None:
         identity = np.array(
             [[0.0, 0.0], [239.0, 0.0], [239.0, 239.0], [0.0, 239.0]],
@@ -409,6 +470,21 @@ class TestDarkOnLightVision:
         with pytest.raises(ConfigurationError):
             ClassicalLaneDetector(
                 preprocessor, far_field_crop_ratio=far_field_crop_ratio
+            )
+
+    @pytest.mark.parametrize(
+        "continuity_max_jump_px", [-1.0, 0.0, float("nan"), True]
+    )
+    def test_continuity_max_jump_rejects_invalid_values(
+        self, continuity_max_jump_px: float
+    ) -> None:
+        transformer = PerspectiveTransformer.from_normalized(320, 240)
+        preprocessor = LaneImagePreprocessor(
+            transformer, track_mode="dark_on_light"
+        )
+        with pytest.raises(ConfigurationError):
+            ClassicalLaneDetector(
+                preprocessor, continuity_max_jump_px=continuity_max_jump_px
             )
 
     def test_dark_mode_default_is_unchanged(self) -> None:

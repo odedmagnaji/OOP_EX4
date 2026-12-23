@@ -113,7 +113,9 @@ def create_lab_pipeline(
     """Build a calibrated vision + control + kinematics pipeline for lab tracks.
 
     Enable ``use_blackhat_dark_filter`` for live camera frames; the simulator and
-    replay pipeline keep their established segmentation behavior by default.
+    replay pipeline keep their established segmentation behavior by default. On
+    720p live frames, the detector includes a little more of the near field and
+    enables temporal centerline continuity to reject adjacent-track hypotheses.
     """
     cfg = profile if profile is not None else LabControlProfile()
     source_roi = (
@@ -156,7 +158,15 @@ def create_lab_pipeline(
         lane_width_px=lane_w_px,
         min_lane_separation_px=max(16, int(round(lane_w_px * 0.45))),
         use_border_fusion=True,
-        far_field_crop_ratio=cfg.far_field_crop_ratio,
+        # Live ROI expansion is paired with continuity gating for nearby track overlaps.
+        far_field_crop_ratio=(
+            0.72
+            if use_blackhat_dark_filter and frame_size[1] >= 600
+            else cfg.far_field_crop_ratio
+        ),
+        continuity_max_jump_px=(
+            20.0 if use_blackhat_dark_filter and frame_size[1] >= 600 else None
+        ),
     )
     controller = PIDLaneController(
         kp=cfg.kp,

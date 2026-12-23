@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import cv2
 import numpy as np
 
@@ -40,6 +42,7 @@ class ClassicalLaneDetector(LaneDetector):
         min_lane_separation_px: int = 40,
         use_border_fusion: bool | None = None,
         far_field_crop_ratio: float = 0.0,
+        continuity_max_jump_px: float | None = None,
     ) -> None:
         """Configure the sliding-window detector and geometry math helper.
 
@@ -55,6 +58,8 @@ class ClassicalLaneDetector(LaneDetector):
                 histogram peaks to treat them as distinct lane boundaries.
             far_field_crop_ratio: Fraction of distant BEV rows to exclude when border
                 fusion is active, preventing nearby track segments from merging.
+            continuity_max_jump_px: Optional maximum centerline movement per frame in
+                BEV pixels. Enable for sequential live-camera frames only.
         """
         if not isinstance(preprocessor, LaneImagePreprocessor):
             raise ConfigurationError(
@@ -101,6 +106,24 @@ class ClassicalLaneDetector(LaneDetector):
                 f"got {far_field_crop_ratio}."
             )
         self._far_field_crop_ratio: float = float(far_field_crop_ratio)
+        if continuity_max_jump_px is not None and (
+            isinstance(continuity_max_jump_px, bool)
+            or not isinstance(continuity_max_jump_px, (int, float))
+            or not np.isfinite(continuity_max_jump_px)
+            or continuity_max_jump_px <= 0.0
+        ):
+            raise ConfigurationError(
+                "continuity_max_jump_px must be finite and > 0 when provided, "
+                f"got {continuity_max_jump_px}."
+            )
+        self._continuity_max_jump_px: float | None = (
+            float(continuity_max_jump_px)
+            if continuity_max_jump_px is not None
+            else None
+        )
+        self._previous_geometry: LaneGeometry | None = None
+        self._pending_center_x: float | None = None
+        self._pending_center_count: int = 0
 
     def detect(self, frame: FramePacket) -> LaneGeometry:
         """Detect lane centerline geometry from ``frame`` in BEV coordinates.
@@ -126,7 +149,7 @@ class ClassicalLaneDetector(LaneDetector):
         nonzero_y, nonzero_x = np.nonzero(binary_bev)
 
         if nonzero_x.size < self._min_lane_pixels:
-            return self._empty_geometry(bev_w)
+            return self._empty_detection(bev_w)
 
         midpoint = bev_w // 2
         histogram_region = (
@@ -139,7 +162,17 @@ class ClassicalLaneDetector(LaneDetector):
             histogram = np.sum(binary_bev > 0, axis=0)
 
         if self._use_border_fusion:
-            left_base, right_base = self._find_border_peaks(histogram, midpoint)
+            expected_center_x = None
+            if self._previous_geometry is not None:
+                expected_center_x = float(
+                    np.polyval(
+                        self._previous_geometry.poly_coeffs,
+                        0.91 * float(bev_h - 1),
+                    )
+                )
+            left_base, right_base = self._find_border_peaks(
+                histogram, midpoint, expected_center_x=expected_center_x
+            )
         else:
             left_peak_val = int(np.max(histogram[:midpoint])) if midpoint > 0 else 0
             right_peak_val = int(np.max(histogram[midpoint:])) if midpoint < bev_w else 0
@@ -177,7 +210,7 @@ class ClassicalLaneDetector(LaneDetector):
         right_coeffs = self._try_fit(right_pts)
 
         if left_coeffs is None and right_coeffs is None:
-            return self._empty_geometry(bev_w)
+            return self._empty_detection(bev_w)
 
         supported_y = (
             np.concatenate(
@@ -189,7 +222,7 @@ class ClassicalLaneDetector(LaneDetector):
         y_min = float(np.min(supported_y))
         y_max = float(np.max(supported_y))
         if abs(y_max - y_min) <= 1e-6:
-            return self._empty_geometry(bev_w)
+            return self._empty_detection(bev_w)
 
         ys = np.linspace(y_max, y_min, self._lane_math.num_samples, dtype=np.float64)
         try:
@@ -207,7 +240,7 @@ class ClassicalLaneDetector(LaneDetector):
                 is_extrapolated,
                 bev_h,
             )
-            return self._lane_math.analyze_centerline(
+            geometry = self._lane_math.analyze_centerline(
                 center_pts,
                 image_width=bev_w,
                 image_height=bev_h,
@@ -216,8 +249,9 @@ class ClassicalLaneDetector(LaneDetector):
                 right_points=right_pts if right_pts.shape[0] > 0 else None,
                 is_extrapolated=is_extrapolated,
             )
+            return self._apply_centerline_continuity(geometry, bev_w, bev_h)
         except LaneDetectionError:
-            return self._empty_geometry(bev_w)
+            return self._empty_detection(bev_w)
 
     @staticmethod
     def _remove_short_components(binary_bev: np.ndarray) -> np.ndarray:
@@ -233,9 +267,13 @@ class ClassicalLaneDetector(LaneDetector):
         return np.where(keep[labels], np.uint8(255), np.uint8(0))
 
     def _find_border_peaks(
-        self, histogram: np.ndarray, midpoint: int
+        self,
+        histogram: np.ndarray,
+        midpoint: int,
+        *,
+        expected_center_x: float | None = None,
     ) -> tuple[int | None, int | None]:
-        """Find outermost left and right border peaks, ignoring a central dashed line."""
+        """Find nominal-width road boundaries, preferring the previous road center."""
         if histogram.size == 0 or int(np.max(histogram)) == 0:
             return (None, None)
 
@@ -273,12 +311,25 @@ class ClassicalLaneDetector(LaneDetector):
             if right - left >= self._min_lane_separation_px
         ]
         if candidate_pairs:
+            def pair_score(pair: tuple[int, int]) -> float:
+                center_x = (pair[0] + pair[1]) / 2.0
+                center_error = abs(
+                    center_x
+                    - (
+                        expected_center_x
+                        if expected_center_x is not None
+                        else float(midpoint)
+                    )
+                )
+                center_weight = 2.0 if expected_center_x is not None else 0.08
+                return (
+                    abs((pair[1] - pair[0]) - self._lane_width_px)
+                    + center_weight * center_error
+                )
+
             best_pair = min(
                 candidate_pairs,
-                key=lambda pair: (
-                    abs((pair[1] - pair[0]) - self._lane_width_px)
-                    + 0.08 * abs((pair[0] + pair[1]) / 2.0 - midpoint)
-                ),
+                key=pair_score,
             )
             width_error = abs(
                 (best_pair[1] - best_pair[0]) - self._lane_width_px
@@ -288,6 +339,77 @@ class ClassicalLaneDetector(LaneDetector):
 
         single = max(peaks, key=lambda peak: smooth[peak])
         return (single, None) if single < midpoint else (None, single)
+
+    def _empty_detection(self, bev_width: int) -> LaneGeometry:
+        """Return empty geometry and clear any incomplete continuity confirmation."""
+        self._pending_center_x = None
+        self._pending_center_count = 0
+        return self._empty_geometry(bev_width)
+
+    def _apply_centerline_continuity(
+        self, geometry: LaneGeometry, image_width: int, image_height: int
+    ) -> LaneGeometry:
+        """Reject isolated hypothesis jumps and bound confirmed centerline movement."""
+        max_jump = self._continuity_max_jump_px
+        if (
+            max_jump is None
+            or geometry.confidence <= 0.0
+            or geometry.centerline_points.size == 0
+        ):
+            return geometry
+
+        anchor_y = 0.91 * float(image_height - 1)
+        center_x = float(np.polyval(geometry.poly_coeffs, anchor_y))
+        previous = self._previous_geometry
+        if previous is None:
+            self._previous_geometry = geometry
+            return geometry
+
+        sample_y = np.unique(
+            np.append(geometry.centerline_points[:, 1], anchor_y)
+        )
+        current_x = np.polyval(geometry.poly_coeffs, sample_y)
+        previous_xs = np.polyval(previous.poly_coeffs, sample_y)
+        displacement = current_x - previous_xs
+        max_displacement = float(np.max(np.abs(displacement)))
+        if max_displacement <= max_jump:
+            self._previous_geometry = geometry
+            self._pending_center_x = None
+            self._pending_center_count = 0
+            return geometry
+
+        tolerance = max(4.0, 0.5 * max_jump)
+        if (
+            self._pending_center_x is not None
+            and abs(center_x - self._pending_center_x) <= tolerance
+        ):
+            self._pending_center_count += 1
+        else:
+            self._pending_center_x = center_x
+            self._pending_center_count = 1
+
+        if self._pending_center_count < 2:
+            return replace(
+                previous,
+                confidence=min(previous.confidence, geometry.confidence) * 0.75,
+            )
+
+        blend = max_jump / max_displacement
+        bounded_points = np.column_stack(
+            (previous_xs + blend * displacement, sample_y)
+        )
+        bounded_geometry = self._lane_math.analyze_centerline(
+            bounded_points,
+            image_width=image_width,
+            image_height=image_height,
+            confidence=geometry.confidence * 0.85,
+            left_points=geometry.left_points,
+            right_points=geometry.right_points,
+            is_extrapolated=geometry.is_extrapolated,
+        )
+        self._previous_geometry = bounded_geometry
+        self._pending_center_x = center_x
+        return bounded_geometry
 
     def _sliding_window_points(
         self,

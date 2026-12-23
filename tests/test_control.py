@@ -237,12 +237,27 @@ class TestPurePursuitController:
             max_steering_rad=0.1,
             min_speed=20.0,
             max_speed=90.0,
+            curvature_speed_gain=0.1,
         )
         straight = ctrl.compute_command(_make_lane(), frame_index=0, timestamp_sec=0.0)
         sharp = ctrl.compute_command(
             _make_lane(center_x_shift_px=200.0), frame_index=1, timestamp_sec=0.03
         )
+        reference = PurePursuitController(
+            image_width=240.0,
+            image_height=240.0,
+            wheelbase_m=0.044,
+            max_steering_rad=0.1,
+            min_speed=20.0,
+            max_speed=90.0,
+            curvature_speed_gain=0.35,
+        ).compute_command(
+            _make_lane(center_x_shift_px=200.0),
+            frame_index=1,
+            timestamp_sec=0.03,
+        )
         assert 20.0 <= sharp.speed < straight.speed <= 90.0
+        assert sharp.speed > reference.speed
         assert sharp.wheel == pytest.approx(100.0)
 
     def test_low_confidence_reduces_speed_and_centers_steering(self) -> None:

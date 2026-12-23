@@ -496,7 +496,7 @@ class PipelineManager:
                 lookahead_ratio=profile.lookahead_ratio,
                 min_speed=profile.min_speed,
                 max_speed=profile.max_speed,
-                curvature_speed_gain=0.35,
+                curvature_speed_gain=0.1 if config.mode == "live" else 0.35,
             )
             switchable = LiveSwitchableController(
                 pid_controller=pid_ctrl,
