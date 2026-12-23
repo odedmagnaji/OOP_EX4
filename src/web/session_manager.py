@@ -12,8 +12,9 @@ import time
 import numpy as np
 
 from src.control.pure_pursuit import PurePursuitController
+from src.control.recovery import RecoveryState, ReverseRecoveryController
 from src.core.exceptions import ConfigurationError, MediaIOError, RCControlError
-from src.core.interfaces import FrameSource, VehicleActuator
+from src.core.interfaces import DrivingController, FrameSource, VehicleActuator
 from src.core.models import ControlCommand, FramePacket, LaneGeometry
 from src.engine.race_engine import RaceEngine
 from src.io.actuators import NullActuator
@@ -131,11 +132,14 @@ class PipelineManager:
         self._speed: float = 0.0
         self._off_track_frames: int = 0
         self._laps_completed: int = 0
+        self._recovery_state: str = RecoveryState.TRACKING.value
+        self._recovery_pulses: int = 0
 
         self._frame_seq: int = 0
         self._latest_jpeg: bytes | None = None
 
         self._active_controller: LiveSwitchableController | None = None
+        self._active_recovery: ReverseRecoveryController | None = None
         self._active_actuator: VehicleActuator | None = None
         self._active_recorder: ToggleableRecorder | None = None
         self._active_simulator: FPVSimulator | None = None
@@ -163,6 +167,9 @@ class PipelineManager:
                 throttle_min_forward=self._config.throttle_min_forward,
                 trim=self._config.trim,
                 record=self._config.record,
+                reverse_recovery=self._config.reverse_recovery,
+                recovery_state=self._recovery_state,
+                recovery_pulses=self._recovery_pulses,
                 fps=self._fps,
                 frame_index=self._frame_index,
                 frame_age_ms=frame_age_ms,
@@ -207,6 +214,7 @@ class PipelineManager:
                 throttle_min_forward=config.throttle_min_forward,
                 trim=config.trim,
                 record=config.record,
+                reverse_recovery=config.reverse_recovery,
                 car_ip=config.car_ip,
                 control_port=config.control_port,
                 rtsp_url=config.rtsp_url,
@@ -232,6 +240,8 @@ class PipelineManager:
             self._speed = 0.0
             self._off_track_frames = 0
             self._laps_completed = 0
+            self._recovery_state = RecoveryState.TRACKING.value
+            self._recovery_pulses = 0
             self._stop_event.clear()
 
             worker = threading.Thread(
@@ -298,6 +308,7 @@ class PipelineManager:
         throttle_min_forward: int | None = None,
         trim: int | None = None,
         record: bool | None = None,
+        reverse_recovery: bool | None = None,
     ) -> SessionStatus:
         """Apply live tuning updates without restarting the active pipeline."""
         with self._lock:
@@ -340,6 +351,11 @@ class PipelineManager:
             if record is not None and not isinstance(record, bool):
                 raise ConfigurationError("record must be a bool.")
             new_record = cfg.record if record is None else record
+            if reverse_recovery is not None and not isinstance(reverse_recovery, bool):
+                raise ConfigurationError("reverse_recovery must be a bool.")
+            new_reverse_recovery = (
+                cfg.reverse_recovery if reverse_recovery is None else reverse_recovery
+            )
 
             updated = SessionConfig(
                 mode=cfg.mode,
@@ -350,6 +366,7 @@ class PipelineManager:
                 throttle_min_forward=new_throttle_min_forward,
                 trim=new_trim,
                 record=new_record,
+                reverse_recovery=new_reverse_recovery,
                 car_ip=cfg.car_ip,
                 control_port=cfg.control_port,
                 rtsp_url=cfg.rtsp_url,
@@ -357,11 +374,14 @@ class PipelineManager:
             )
             self._config = updated
             active_ctrl = self._active_controller
+            active_recovery = self._active_recovery
             active_act = self._active_actuator
             active_rec = self._active_recorder
 
         if active_ctrl is not None and controller is not None:
             active_ctrl.set_active(new_controller)
+        if active_recovery is not None and reverse_recovery is not None:
+            active_recovery.set_enabled(new_reverse_recovery)
         if active_act is not None and (
             max_throttle is not None
             or throttle_min_forward is not None
@@ -493,7 +513,7 @@ class PipelineManager:
                 meters_per_pixel=profile.lane_width_m / profile.bev_lane_width_px,
                 wheelbase_m=_WHEELBASE_M,
                 max_steering_rad=math.radians(_MAX_STEERING_DEG),
-                lookahead_ratio=profile.lookahead_ratio,
+                lookahead_ratio=0.55 if config.mode == "live" else profile.lookahead_ratio,
                 min_speed=profile.min_speed,
                 max_speed=profile.max_speed,
                 curvature_speed_gain=0.1 if config.mode == "live" else 0.35,
@@ -502,6 +522,14 @@ class PipelineManager:
                 pid_controller=pid_ctrl,
                 pure_pursuit_controller=pure_pursuit,
                 initial=config.controller,
+            )
+            recovery: ReverseRecoveryController | None = (
+                ReverseRecoveryController(switchable, enabled=config.reverse_recovery)
+                if config.mode == "live"
+                else None
+            )
+            active_engine_controller: DrivingController = (
+                recovery if recovery is not None else switchable
             )
             pace_sec = (
                 1.0 / source.fps
@@ -524,6 +552,7 @@ class PipelineManager:
 
             with self._lock:
                 self._active_controller = switchable
+                self._active_recovery = recovery
                 self._active_actuator = actuator
                 self._active_recorder = recorder
                 self._active_simulator = simulator
@@ -531,7 +560,7 @@ class PipelineManager:
             engine = RaceEngine(
                 source=source,
                 detector=detector,
-                controller=switchable,
+                controller=active_engine_controller,
                 actuator=actuator,
                 renderer=renderer,
                 recorder=recorder,
@@ -596,6 +625,7 @@ class PipelineManager:
                     pass
             with self._lock:
                 self._active_controller = None
+                self._active_recovery = None
                 self._active_actuator = None
                 self._active_recorder = None
                 self._active_simulator = None
@@ -630,6 +660,9 @@ class PipelineManager:
                 self._confidence = lane.confidence
             self._wheel = command.wheel
             self._speed = command.speed
+            if self._active_recovery is not None:
+                self._recovery_state = self._active_recovery.state.value
+                self._recovery_pulses = self._active_recovery.pulses_used
             if self._active_simulator is not None:
                 sim_state = self._active_simulator.state
                 self._off_track_frames = sim_state.off_track_frames

@@ -220,6 +220,30 @@ class TestControlCommand:
         assert stopped.wheel == 50.0
         assert stopped.speed == 0.0
         assert stopped.frame_index == 9
+        assert stopped.is_reverse is False
+
+    def test_explicit_reverse_command_and_validation(self) -> None:
+        rev = ControlCommand.reverse(wheel=0.0, speed=55.0, frame_index=4, timestamp_sec=0.2)
+        assert rev.wheel == 0.0
+        assert rev.speed == -55.0
+        assert rev.allow_reverse is True
+        assert rev.is_reverse is True
+        assert rev.normalized_throttle == pytest.approx(-0.55)
+
+        signed = ControlCommand(wheel=50.0, speed=-25.0, allow_reverse=True)
+        assert signed.is_reverse is True
+        assert signed.normalized_throttle == pytest.approx(-0.25)
+
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand.reverse(wheel=50.0, speed=0.0)
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand.reverse(wheel=50.0, speed=-10.0)
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand.reverse(wheel=50.0, speed=101.0)
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand(wheel=50.0, speed=-101.0, allow_reverse=True)
+        with pytest.raises(InvalidControlCommandError):
+            ControlCommand(wheel=50.0, speed=10.0, allow_reverse="yes")  # type: ignore[arg-type]
 
     def test_control_command_rejects_booleans_and_non_finite_clamped(self) -> None:
         with pytest.raises(InvalidControlCommandError):

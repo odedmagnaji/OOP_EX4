@@ -62,9 +62,20 @@ def _validate_finite_float(
     return numeric
 
 
+_DEFAULT_REVERSE_MIN_OFFSET: int = 18
+_DEFAULT_REVERSE_MAX_OFFSET: int = 32
+
 @dataclass(frozen=True, slots=True)
 class TechFPVCarConfig:
-    """Validated hardware protocol and calibration settings for Tech FPV Car."""
+    """Validated hardware protocol and calibration settings for Tech FPV Car.
+
+    Reverse throttle bytes sit on the opposite side of ``throttle_stop`` from
+    the forward bytes. ``throttle_min_reverse`` is the deadzone edge used for
+    the gentlest reverse command and ``throttle_max_reverse`` the byte used
+    for full reverse. When left as ``None`` they resolve to ``throttle_stop -
+    18`` and ``throttle_stop - 32`` (``110`` and ``96`` for the default stop of
+    ``128``), mirrored above ``throttle_stop`` when ``invert_throttle`` is True.
+    """
 
     car_ip: str = "172.16.11.1"
     control_port: int = 23458
@@ -79,6 +90,8 @@ class TechFPVCarConfig:
     throttle_min_forward: int = 146
     throttle_max_forward: int = 160
     invert_throttle: bool = False
+    throttle_min_reverse: int | None = None
+    throttle_max_reverse: int | None = None
     heartbeat_interval_sec: float = 0.05
     stop_burst_count: int = 10
     stop_burst_interval_sec: float = 0.05
@@ -139,6 +152,7 @@ class TechFPVCarConfig:
                     f"When invert_throttle is True, must satisfy throttle_stop ({tstop}) "
                     f">= throttle_min_forward ({tmin}) >= throttle_max_forward ({tmax})."
                 )
+        self._resolve_reverse_bounds(tstop)
 
         object.__setattr__(
             self,
@@ -168,6 +182,50 @@ class TechFPVCarConfig:
                 max_value=0.5,
             ),
         )
+
+    def _resolve_reverse_bounds(self, throttle_stop: int) -> None:
+        """Resolve default reverse bytes and validate them against ``throttle_stop``."""
+        sign = 1 if self.invert_throttle else -1
+        rmin = (
+            throttle_stop + sign * _DEFAULT_REVERSE_MIN_OFFSET
+            if self.throttle_min_reverse is None
+            else self.throttle_min_reverse
+        )
+        rmax = (
+            throttle_stop + sign * _DEFAULT_REVERSE_MAX_OFFSET
+            if self.throttle_max_reverse is None
+            else self.throttle_max_reverse
+        )
+        rmin = _validate_int_range(
+            rmin, "throttle_min_reverse", min_value=0, max_value=255
+        )
+        rmax = _validate_int_range(
+            rmax, "throttle_max_reverse", min_value=0, max_value=255
+        )
+        if not self.invert_throttle:
+            if not (rmax <= rmin < throttle_stop):
+                raise ConfigurationError(
+                    f"When invert_throttle is False, must satisfy throttle_max_reverse "
+                    f"({rmax}) <= throttle_min_reverse ({rmin}) < throttle_stop "
+                    f"({throttle_stop})."
+                )
+        elif not (throttle_stop < rmin <= rmax):
+            raise ConfigurationError(
+                f"When invert_throttle is True, must satisfy throttle_stop "
+                f"({throttle_stop}) < throttle_min_reverse ({rmin}) <= "
+                f"throttle_max_reverse ({rmax})."
+            )
+        object.__setattr__(self, "throttle_min_reverse", rmin)
+        object.__setattr__(self, "throttle_max_reverse", rmax)
+
+    @property
+    def reverse_throttle_bounds(self) -> tuple[int, int]:
+        """Return resolved ``(throttle_min_reverse, throttle_max_reverse)`` bytes."""
+        rmin = self.throttle_min_reverse
+        rmax = self.throttle_max_reverse
+        if rmin is None or rmax is None:
+            raise ConfigurationError("Reverse throttle bounds are unresolved.")
+        return (rmin, rmax)
 
 
 class TechFPVPacketBuilder:
@@ -205,7 +263,13 @@ class TechFPVPacketBuilder:
         return bytes(pkt)
 
     def command_to_bytes(self, command: ControlCommand) -> tuple[int, int]:
-        """Map a bounded ``ControlCommand`` (no reverse) to ``(steering, throttle)`` bytes."""
+        """Map a bounded ``ControlCommand`` to ``(steering, throttle)`` bytes.
+
+        ``speed == 0`` maps exactly to ``throttle_stop``; positive speeds scale
+        from ``throttle_min_forward`` to ``throttle_max_forward``; negative
+        (explicit reverse) speeds scale from ``throttle_min_reverse`` to
+        ``throttle_max_reverse`` so reverse always skips the ESC deadzone.
+        """
         if not isinstance(command, ControlCommand):
             raise InvalidControlCommandError(
                 f"command must be a ControlCommand, got {type(command).__name__}."
@@ -224,8 +288,12 @@ class TechFPVPacketBuilder:
             steer = round(cfg.steering_center + u * (cfg.steering_max - cfg.steering_center))
         steer = max(0, min(255, int(steer)))
 
-        if command.speed <= 0.0:
+        if command.speed == 0.0:
             throttle = cfg.throttle_stop
+        elif command.speed < 0.0:
+            rmin, rmax = cfg.reverse_throttle_bounds
+            frac = -command.speed / 100.0
+            throttle = round(rmin + frac * (rmax - rmin))
         else:
             frac = command.speed / 100.0
             throttle = round(

@@ -137,6 +137,10 @@ class FPVSimulator(FrameSource, VehicleActuator):
             raise InvalidControlCommandError(
                 f"command must be a ControlCommand, got {type(command).__name__}."
             )
+        if command.is_reverse:
+            raise InvalidControlCommandError(
+                "FPVSimulator models forward motion only; reverse commands are unsupported."
+            )
 
         next_state = self._kinematics.step(self._state, command, self._dt_sec)
         on_track = self._track.is_on_track(next_state.x, next_state.y)

@@ -207,6 +207,7 @@
       <div class="metric"><div class="label">Confidence</div><div id="mConf" class="val">0.00</div></div>
       <div class="metric"><div class="label">Wheel</div><div id="mWheel" class="val">50.0</div></div>
       <div class="metric"><div class="label">Speed</div><div id="mSpeed" class="val">0.0</div></div>
+      <div class="metric"><div class="label">Recovery</div><div id="mRecovery" class="val">TRACKING</div></div>
       <div class="metric"><div class="label">Off-Track</div><div id="mOff" class="val">0</div></div>
     </section>
 
@@ -271,6 +272,11 @@
             <input id="recordCheck" type="checkbox">
             <span>Record MP4 + CSV to outputs/</span>
           </label>
+
+          <label class="checkbox-row">
+            <input id="reverseRecoveryCheck" type="checkbox" checked>
+            <span>Reverse recovery (3-point turn, live)</span>
+          </label>
         </div>
       </section>
     </div>
@@ -299,6 +305,7 @@
     const trimSlider = el("trimSlider");
     const trimVal = el("trimVal");
     const recordCheck = el("recordCheck");
+    const reverseRecoveryCheck = el("reverseRecoveryCheck");
     const streamImg = el("streamImg");
     const errorBanner = el("errorBanner");
 
@@ -341,6 +348,9 @@
       el("mConf").textContent = Number(s.confidence).toFixed(2);
       el("mWheel").textContent = Number(s.wheel).toFixed(1);
       el("mSpeed").textContent = Number(s.speed).toFixed(1);
+      const recState = s.recovery_state || "TRACKING";
+      const recPulses = Number(s.recovery_pulses || 0);
+      el("mRecovery").textContent = recPulses > 0 ? `${recState} (${recPulses})` : recState;
       el("mOff").textContent = String(s.off_track_frames);
       const stopBanner = el("stopBanner");
       stopBanner.textContent = s.stop_reason ? `Session stopped: ${s.stop_reason}` : "";
@@ -365,6 +375,7 @@
           throttle_min_forward: Number(throttleMinSlider.value),
           trim: Number(trimSlider.value),
           record: recordCheck.checked,
+          reverse_recovery: reverseRecoveryCheck.checked,
         });
         applyStatus(s);
       } catch (err) {
@@ -384,6 +395,7 @@
           throttle_min_forward: Number(throttleMinSlider.value),
           trim: Number(trimSlider.value),
           record: recordCheck.checked,
+          reverse_recovery: reverseRecoveryCheck.checked,
         });
         applyStatus(s);
         streamImg.src = "/stream.mjpg?t=" + Date.now();
@@ -415,6 +427,7 @@
     modeSelect.addEventListener("change", updateModeVisibility);
     controllerSelect.addEventListener("change", pushLiveConfig);
     recordCheck.addEventListener("change", pushLiveConfig);
+    reverseRecoveryCheck.addEventListener("change", pushLiveConfig);
     throttleSlider.addEventListener("input", () => {
       throttleVal.textContent = throttleSlider.value;
       constrainThrottleFloor();

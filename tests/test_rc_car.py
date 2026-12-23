@@ -156,6 +156,56 @@ class TestTechFPVPacketBuilder:
         assert scaled_forward == 150
         assert mid_forward == 153
 
+    def test_reverse_throttle_maps_below_stop_and_skips_deadzone(self) -> None:
+        cfg = TechFPVCarConfig()
+        assert cfg.reverse_throttle_bounds == (110, 96)
+        builder = TechFPVPacketBuilder(cfg)
+
+        s_rev, t_small = builder.command_to_bytes(
+            ControlCommand.reverse(wheel=0.0, speed=1.0)
+        )
+        _, t_mid = builder.command_to_bytes(
+            ControlCommand.reverse(wheel=50.0, speed=50.0)
+        )
+        _, t_full = builder.command_to_bytes(
+            ControlCommand.reverse(wheel=100.0, speed=100.0)
+        )
+
+        assert s_rev == cfg.steering_min
+        assert t_small <= 110 < cfg.throttle_stop
+        assert t_mid == 103
+        assert t_full == 96
+
+        pkt = builder.build(ControlCommand.reverse(wheel=0.0, speed=55.0))
+        assert pkt[10] < cfg.throttle_stop
+        assert pkt[14] == (pkt[9] ^ pkt[10] ^ pkt[11])
+
+    def test_inverted_throttle_reverse_bounds_and_validation(self) -> None:
+        cfg = TechFPVCarConfig(
+            invert_throttle=True,
+            throttle_stop=0x80,
+            throttle_min_forward=0x80,
+            throttle_max_forward=0x76,
+        )
+        assert cfg.reverse_throttle_bounds == (146, 160)
+        builder = TechFPVPacketBuilder(cfg)
+        _, t_full_rev = builder.command_to_bytes(
+            ControlCommand.reverse(wheel=50.0, speed=100.0)
+        )
+        assert t_full_rev == 160
+
+        with pytest.raises(ConfigurationError):
+            TechFPVCarConfig(throttle_min_reverse=130, throttle_max_reverse=100)
+        with pytest.raises(ConfigurationError):
+            TechFPVCarConfig(
+                invert_throttle=True,
+                throttle_stop=0x80,
+                throttle_min_forward=0x80,
+                throttle_max_forward=0x76,
+                throttle_min_reverse=120,
+                throttle_max_reverse=150,
+            )
+
     def test_packet_structure_xor_checksum_and_immutability(self) -> None:
         base_before = bytes(TechFPVPacketBuilder.BASE_PACKET)
         builder = TechFPVPacketBuilder()

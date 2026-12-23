@@ -210,6 +210,7 @@ def test_live_config_update_and_estop_with_mock_rc_actuator(tmp_path: Path) -> N
                 "max_throttle": 185,
                 "throttle_min_forward": 155,
                 "trim": 10,
+                "reverse_recovery": False,
             },
         )
         assert upd.status_code == 200
@@ -218,6 +219,9 @@ def test_live_config_update_and_estop_with_mock_rc_actuator(tmp_path: Path) -> N
         assert upd_json["max_throttle"] == 185
         assert upd_json["throttle_min_forward"] == 155
         assert upd_json["trim"] == 10
+        assert upd_json["reverse_recovery"] is False
+        assert upd_json["recovery_state"] == "TRACKING"
+        assert upd_json["recovery_pulses"] == 0
 
         act = created_actuators[0]
         assert len(act.updated_configs) >= 1

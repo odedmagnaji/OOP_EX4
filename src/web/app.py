@@ -42,6 +42,7 @@ class StartRequest(BaseModel):
     throttle_min_forward: int = DEFAULT_THROTTLE_MIN_FORWARD
     trim: int = DEFAULT_TRIM
     record: bool = False
+    reverse_recovery: bool = True
     car_ip: str = DEFAULT_CAR_IP
     control_port: int = DEFAULT_CONTROL_PORT
     rtsp_url: str = DEFAULT_RTSP_URL
@@ -56,6 +57,7 @@ class ConfigUpdateRequest(BaseModel):
     throttle_min_forward: int | None = None
     trim: int | None = None
     record: bool | None = None
+    reverse_recovery: bool | None = None
 
 
 def _build_placeholder_jpeg() -> bytes:
@@ -118,6 +120,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
                 throttle_min_forward=req.throttle_min_forward,
                 trim=req.trim,
                 record=req.record,
+                reverse_recovery=req.reverse_recovery,
                 car_ip=req.car_ip,
                 control_port=req.control_port,
                 rtsp_url=req.rtsp_url,
@@ -145,6 +148,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
                 throttle_min_forward=req.throttle_min_forward,
                 trim=req.trim,
                 record=req.record,
+                reverse_recovery=req.reverse_recovery,
             )
             return JSONResponse(status.to_dict())
         except (ConfigurationError, RCControlError) as exc:

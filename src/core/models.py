@@ -243,19 +243,30 @@ class LaneGeometry:
 class ControlCommand:
     """Bounded steering and throttle command for the RC car.
 
+    Forward-only by default: ``speed`` must lie in ``[0.0, 100.0]``. Reverse
+    motion is an explicit opt-in (``allow_reverse=True``, normally created via
+    :meth:`reverse`) which widens ``speed`` to the signed range
+    ``[-100.0, 100.0]`` where negative values command reverse throttle. This
+    keeps every forward-only controller unable to emit reverse by accident.
+
     Attributes:
         wheel: Steering command in ``[0.0, 100.0]`` (``50.0`` straight, ``< 50`` left, ``> 50`` right).
-        speed: Forward throttle command in ``[0.0, 100.0]``.
+        speed: Throttle command in ``[0.0, 100.0]``, or ``[-100.0, 100.0]``
+            when ``allow_reverse`` is True (negative = reverse).
         frame_index: Associated frame index (``>= 0``).
         timestamp_sec: Associated timestamp in seconds (``>= 0.0``).
+        allow_reverse: Opt-in flag permitting a negative (reverse) ``speed``.
     """
 
     wheel: float
     speed: float
     frame_index: int = 0
     timestamp_sec: float = 0.0
+    allow_reverse: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.allow_reverse, bool):
+            raise InvalidControlCommandError("allow_reverse must be a bool.")
         object.__setattr__(
             self,
             "wheel",
@@ -274,7 +285,7 @@ class ControlCommand:
                 self.speed,
                 "speed",
                 InvalidControlCommandError,
-                min_value=0.0,
+                min_value=-100.0 if self.allow_reverse else 0.0,
                 max_value=100.0,
             ),
         )
@@ -315,6 +326,48 @@ class ControlCommand:
         )
 
     @classmethod
+    def reverse(
+        cls,
+        wheel: float,
+        speed: float,
+        frame_index: int = 0,
+        timestamp_sec: float = 0.0,
+    ) -> ControlCommand:
+        """Create an explicit reverse command with reverse throttle magnitude ``speed``.
+
+        Args:
+            wheel: Steering command in ``[0.0, 100.0]``.
+            speed: Reverse throttle magnitude in ``(0.0, 100.0]``.
+            frame_index: Associated frame index (``>= 0``).
+            timestamp_sec: Associated timestamp in seconds (``>= 0.0``).
+
+        Returns:
+            A ``ControlCommand`` with ``allow_reverse=True`` and ``speed = -speed``.
+
+        Raises:
+            InvalidControlCommandError: If ``speed`` is not in ``(0.0, 100.0]``
+                or any other field is invalid.
+        """
+        magnitude = _ensure_finite_float(
+            speed,
+            "reverse speed",
+            InvalidControlCommandError,
+            min_value=0.0,
+            max_value=100.0,
+        )
+        if magnitude <= 0.0:
+            raise InvalidControlCommandError(
+                f"reverse speed must be > 0.0, got {magnitude}."
+            )
+        return cls(
+            wheel=wheel,
+            speed=-magnitude,
+            frame_index=frame_index,
+            timestamp_sec=timestamp_sec,
+            allow_reverse=True,
+        )
+
+    @classmethod
     def stop(cls, frame_index: int = 0, timestamp_sec: float = 0.0) -> ControlCommand:
         """Create a neutral emergency-stop command (``wheel=50.0, speed=0.0``)."""
         return cls(
@@ -331,8 +384,13 @@ class ControlCommand:
 
     @property
     def normalized_throttle(self) -> float:
-        """Normalized forward throttle in ``[0.0, 1.0]``."""
+        """Normalized signed throttle in ``[-1.0, 1.0]`` (negative only for reverse)."""
         return self.speed / 100.0
+
+    @property
+    def is_reverse(self) -> bool:
+        """Return True when this command requests reverse motion (``speed < 0``)."""
+        return self.speed < 0.0
 
 
 @dataclass(frozen=True, slots=True)

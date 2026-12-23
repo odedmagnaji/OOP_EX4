@@ -107,7 +107,11 @@ class FPVOverlayRenderer(FrameRenderer):
     ) -> None:
         """Draw a legible top-left telemetry HUD with Wheel and Speed percentages."""
         wheel_text = f"Wheel: {command.wheel:.1f}%"
-        speed_text = f"Speed: {command.speed:.1f}%"
+        speed_text = (
+            f"Speed: REV {abs(command.speed):.1f}%"
+            if command.is_reverse
+            else f"Speed: {command.speed:.1f}%"
+        )
         lines = [wheel_text, speed_text]
         if lane is not None:
             lines.append(
@@ -124,20 +128,26 @@ class FPVOverlayRenderer(FrameRenderer):
                 canvas,
                 (6, 6),
                 (6 + box_w, 6 + box_h),
-                (0, 255, 255),
+                (0, 165, 255) if command.is_reverse else (0, 255, 255),
                 thickness=1,
             )
 
         for idx, text in enumerate(lines):
             y_pos = 26 + idx * 22
             if y_pos < canvas.shape[0] - 4:
+                if idx == 1 and command.is_reverse:
+                    color = (0, 165, 255)
+                elif idx < 2:
+                    color = (0, 255, 0)
+                else:
+                    color = (235, 235, 235)
                 cv2.putText(
                     canvas,
                     text,
                     (14, y_pos),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.55,
-                    (0, 255, 0) if idx < 2 else (235, 235, 235),
+                    color,
                     thickness=2 if idx < 2 else 1,
                     lineType=cv2.LINE_AA,
                 )

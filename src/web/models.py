@@ -56,6 +56,7 @@ class SessionConfig:
     throttle_min_forward: int = DEFAULT_THROTTLE_MIN_FORWARD
     trim: int = DEFAULT_TRIM
     record: bool = False
+    reverse_recovery: bool = True
     car_ip: str = DEFAULT_CAR_IP
     control_port: int = DEFAULT_CONTROL_PORT
     rtsp_url: str = DEFAULT_RTSP_URL
@@ -103,6 +104,8 @@ class SessionConfig:
         )
         if not isinstance(self.record, bool):
             raise ConfigurationError("record must be a bool.")
+        if not isinstance(self.reverse_recovery, bool):
+            raise ConfigurationError("reverse_recovery must be a bool.")
         if not isinstance(self.car_ip, str) or not self.car_ip.strip():
             raise ConfigurationError("car_ip must be a non-empty string.")
         validate_int_bounds(self.control_port, "control_port", min_value=1, max_value=65535)
@@ -125,6 +128,9 @@ class SessionStatus:
     throttle_min_forward: int = DEFAULT_THROTTLE_MIN_FORWARD
     trim: int = DEFAULT_TRIM
     record: bool = False
+    reverse_recovery: bool = True
+    recovery_state: str = "TRACKING"
+    recovery_pulses: int = 0
     fps: float = 0.0
     frame_index: int = 0
     frame_age_ms: float = 0.0
@@ -151,6 +157,9 @@ class SessionStatus:
             "throttle_min_forward": self.throttle_min_forward,
             "trim": self.trim,
             "record": self.record,
+            "reverse_recovery": self.reverse_recovery,
+            "recovery_state": self.recovery_state,
+            "recovery_pulses": self.recovery_pulses,
             "fps": round(self.fps, 2),
             "frame_index": self.frame_index,
             "frame_age_ms": round(self.frame_age_ms, 1),

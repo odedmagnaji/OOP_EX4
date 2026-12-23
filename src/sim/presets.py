@@ -160,7 +160,7 @@ def create_lab_pipeline(
         use_border_fusion=True,
         # Live ROI expansion is paired with continuity gating for nearby track overlaps.
         far_field_crop_ratio=(
-            0.72
+            0.60
             if use_blackhat_dark_filter and frame_size[1] >= 600
             else cfg.far_field_crop_ratio
         ),
