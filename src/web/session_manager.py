@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 import math
 from pathlib import Path
 import threading
@@ -28,8 +29,10 @@ from src.sim.simulator import FPVSimulator
 from src.sim.track import RaceTrackMap
 from src.web.models import (
     ControllerName,
+    MAX_FORWARD_THROTTLE_LIMIT,
     MAX_THROTTLE_LIMIT,
     MAX_TRIM_LIMIT,
+    MIN_FORWARD_THROTTLE_LIMIT,
     MIN_THROTTLE_LIMIT,
     MIN_TRIM_LIMIT,
     RecordingItem,
@@ -52,6 +55,7 @@ LiveActuatorFactory = Callable[[SessionConfig], VehicleActuator]
 _SIM_FRAME_SIZE: tuple[int, int] = (320, 240)
 _WHEELBASE_M: float = 0.044
 _MAX_STEERING_DEG: float = 19.0
+_LOGGER = logging.getLogger(__name__)
 
 
 def _default_live_source_factory(config: SessionConfig) -> FrameSource:
@@ -71,6 +75,7 @@ def _build_rc_config(config: SessionConfig) -> TechFPVCarConfig:
         control_port=config.control_port,
         rtsp_url=config.rtsp_url,
         steering_center=128 + config.trim,
+        throttle_min_forward=config.throttle_min_forward,
         throttle_max_forward=config.max_throttle,
     )
 
@@ -112,6 +117,7 @@ class PipelineManager:
         self._config: SessionConfig = SessionConfig()
         self._state: SessionState = "IDLE"
         self._error_message: str | None = None
+        self._stop_reason: str = ""
         self._recording_dir: str | None = None
 
         self._fps: float = 0.0
@@ -154,6 +160,7 @@ class PipelineManager:
                 video_path=self._config.video_path,
                 controller=self._config.controller,
                 max_throttle=self._config.max_throttle,
+                throttle_min_forward=self._config.throttle_min_forward,
                 trim=self._config.trim,
                 record=self._config.record,
                 fps=self._fps,
@@ -167,6 +174,7 @@ class PipelineManager:
                 off_track_frames=self._off_track_frames,
                 laps_completed=self._laps_completed,
                 error_message=self._error_message,
+                stop_reason=self._stop_reason,
                 recording_dir=self._recording_dir,
             )
 
@@ -196,6 +204,7 @@ class PipelineManager:
                 video_path=resolved_video,
                 controller=config.controller,
                 max_throttle=config.max_throttle,
+                throttle_min_forward=config.throttle_min_forward,
                 trim=config.trim,
                 record=config.record,
                 car_ip=config.car_ip,
@@ -210,6 +219,7 @@ class PipelineManager:
             self._config = config
             self._state = "RUNNING"
             self._error_message = None
+            self._stop_reason = ""
             self._recording_dir = None
             self._fps = 0.0
             self._frame_index = 0
@@ -239,6 +249,10 @@ class PipelineManager:
         """Signal the active worker to stop cleanly and wait for shutdown."""
         with self._lock:
             worker = self._worker
+            should_log_stop = self._state == "RUNNING"
+            if should_log_stop and not self._stop_reason:
+                self._stop_reason = "user_stop"
+            stop_reason = self._stop_reason
             self._stop_event.set()
             actuator = self._active_actuator
 
@@ -256,11 +270,15 @@ class PipelineManager:
                 self._state = "STOPPED"
             self._worker = None
 
+        if should_log_stop and stop_reason:
+            _LOGGER.warning("Session stopped: %s", stop_reason)
         return self.get_status()
 
     def estop(self) -> SessionStatus:
         """Immediately command neutral stop (128) on the actuator and halt the run."""
         with self._lock:
+            if self._state == "RUNNING":
+                self._stop_reason = "estop"
             actuator = self._active_actuator
             self._stop_event.set()
 
@@ -277,6 +295,7 @@ class PipelineManager:
         *,
         controller: ControllerName | None = None,
         max_throttle: int | None = None,
+        throttle_min_forward: int | None = None,
         trim: int | None = None,
         record: bool | None = None,
     ) -> SessionStatus:
@@ -296,6 +315,16 @@ class PipelineManager:
                     "max_throttle",
                     min_value=MIN_THROTTLE_LIMIT,
                     max_value=MAX_THROTTLE_LIMIT,
+                )
+            )
+            new_throttle_min_forward = (
+                cfg.throttle_min_forward
+                if throttle_min_forward is None
+                else validate_int_bounds(
+                    throttle_min_forward,
+                    "throttle_min_forward",
+                    min_value=MIN_FORWARD_THROTTLE_LIMIT,
+                    max_value=MAX_FORWARD_THROTTLE_LIMIT,
                 )
             )
             new_trim = (
@@ -318,6 +347,7 @@ class PipelineManager:
                 video_path=cfg.video_path,
                 controller=new_controller,
                 max_throttle=new_max_throttle,
+                throttle_min_forward=new_throttle_min_forward,
                 trim=new_trim,
                 record=new_record,
                 car_ip=cfg.car_ip,
@@ -332,7 +362,11 @@ class PipelineManager:
 
         if active_ctrl is not None and controller is not None:
             active_ctrl.set_active(new_controller)
-        if active_act is not None and (max_throttle is not None or trim is not None):
+        if active_act is not None and (
+            max_throttle is not None
+            or throttle_min_forward is not None
+            or trim is not None
+        ):
             if isinstance(active_act, TechFPVActuator):
                 active_act.update_config(_build_rc_config(updated))
             else:
@@ -449,6 +483,7 @@ class PipelineManager:
                 _, detector, pid_ctrl, base_renderer, _ = create_lab_pipeline(
                     frame_size=source.frame_size,
                     profile=profile,
+                    use_blackhat_dark_filter=True,
                 )
                 actuator = self._live_actuator_factory(config)
 
@@ -509,15 +544,36 @@ class PipelineManager:
 
             with self._lock:
                 if self._state == "RUNNING":
+                    if not self._stop_event.is_set():
+                        if (
+                            config.mode == "live"
+                            and isinstance(source, OpenCVVideoSource)
+                            and source.is_live
+                            and not source.stream_finished
+                        ):
+                            self._stop_reason = "stale_timeout"
+                        else:
+                            self._stop_reason = "stream_eof"
+                        completed_reason = self._stop_reason
+                    else:
+                        completed_reason = ""
                     self._state = "STOPPED"
+                else:
+                    completed_reason = ""
+            if completed_reason:
+                _LOGGER.warning("Session stopped: %s", completed_reason)
         except RCControlError as exc:
             with self._lock:
                 self._state = "ERROR"
                 self._error_message = str(exc)
+                self._stop_reason = f"error: {exc}"
+            _LOGGER.error("Session stopped: %s", self._stop_reason)
         except Exception as exc:
             with self._lock:
                 self._state = "ERROR"
                 self._error_message = f"{type(exc).__name__}: {exc}"
+                self._stop_reason = f"error: {type(exc).__name__}: {exc}"
+            _LOGGER.exception("Session stopped: %s", self._stop_reason)
         finally:
             if recorder is not None:
                 try:

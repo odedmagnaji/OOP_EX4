@@ -76,7 +76,7 @@ class TechFPVCarConfig:
     steering_max: int = 0xC0
     invert_steering: bool = False
     throttle_stop: int = 0x80
-    throttle_min_forward: int = 0x80
+    throttle_min_forward: int = 146
     throttle_max_forward: int = 160
     invert_throttle: bool = False
     heartbeat_interval_sec: float = 0.05
@@ -118,8 +118,8 @@ class TechFPVCarConfig:
         tmin = _validate_int_range(
             self.throttle_min_forward,
             "throttle_min_forward",
-            min_value=0,
-            max_value=255,
+            min_value=128,
+            max_value=190,
         )
         tmax = _validate_int_range(
             self.throttle_max_forward,

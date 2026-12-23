@@ -217,11 +217,11 @@ class RaceSessionRecorder(TelemetrySink):
             )
         if (
             self._last_frame_index is not None
-            and original_frame.frame_index != self._last_frame_index + 1
+            and original_frame.frame_index <= self._last_frame_index
         ):
             raise InvalidFrameError(
-                f"Expected frame_index {self._last_frame_index + 1}, got "
-                f"{original_frame.frame_index}."
+                "original_frame.frame_index must be strictly increasing; "
+                f"got {original_frame.frame_index} after {self._last_frame_index}."
             )
         if (
             self._last_timestamp_sec is not None

@@ -109,6 +109,8 @@ def test_sim_start_status_and_stop(tmp_path: Path) -> None:
         index_res = client.get("/")
         assert index_res.status_code == 200
         assert "E-STOP" in index_res.text
+        assert 'min="135" max="220"' in index_res.text
+        assert "throttle_min_forward" in index_res.text
 
         start_res = client.post(
             "/api/start",
@@ -131,6 +133,7 @@ def test_sim_start_status_and_stop(tmp_path: Path) -> None:
             "video_path",
             "controller",
             "max_throttle",
+            "throttle_min_forward",
             "trim",
             "record",
             "fps",
@@ -144,16 +147,19 @@ def test_sim_start_status_and_stop(tmp_path: Path) -> None:
             "off_track_frames",
             "laps_completed",
             "error_message",
+            "stop_reason",
             "recording_dir",
         }
         assert expected_keys.issubset(status.keys())
         assert status["mode"] == "sim"
         assert status["track"] == "lab_pink"
         assert status["controller"] == "pid"
+        assert status["throttle_min_forward"] == 146
 
         stop_res = client.post("/api/stop")
         assert stop_res.status_code == 200
         assert stop_res.json()["state"] == "STOPPED"
+        assert stop_res.json()["stop_reason"] == "user_stop"
 
 
 def test_live_config_update_and_estop_with_mock_rc_actuator(tmp_path: Path) -> None:
@@ -170,6 +176,7 @@ def test_live_config_update_and_estop_with_mock_rc_actuator(tmp_path: Path) -> N
                 control_port=cfg.control_port,
                 rtsp_url=cfg.rtsp_url,
                 steering_center=128 + cfg.trim,
+                throttle_min_forward=cfg.throttle_min_forward,
                 throttle_max_forward=cfg.max_throttle,
             )
         )
@@ -189,6 +196,7 @@ def test_live_config_update_and_estop_with_mock_rc_actuator(tmp_path: Path) -> N
                 "mode": "live",
                 "controller": "pid",
                 "max_throttle": 160,
+                "throttle_min_forward": 146,
                 "trim": -16,
             },
         )
@@ -197,22 +205,30 @@ def test_live_config_update_and_estop_with_mock_rc_actuator(tmp_path: Path) -> N
 
         upd = client.post(
             "/api/config",
-            json={"controller": "pure_pursuit", "max_throttle": 185, "trim": 10},
+            json={
+                "controller": "pure_pursuit",
+                "max_throttle": 185,
+                "throttle_min_forward": 155,
+                "trim": 10,
+            },
         )
         assert upd.status_code == 200
         upd_json = upd.json()
         assert upd_json["controller"] == "pure_pursuit"
         assert upd_json["max_throttle"] == 185
+        assert upd_json["throttle_min_forward"] == 155
         assert upd_json["trim"] == 10
 
         act = created_actuators[0]
         assert len(act.updated_configs) >= 1
         assert act.config.throttle_max_forward == 185
+        assert act.config.throttle_min_forward == 155
         assert act.config.steering_center == 138
 
         estop_res = client.post("/api/estop")
         assert estop_res.status_code == 200
         assert estop_res.json()["state"] == "STOPPED"
+        assert estop_res.json()["stop_reason"] == "estop"
         assert act.emergency_stop_count >= 1
         assert act.closed is True
 
@@ -300,3 +316,4 @@ def test_live_source_error_sets_error_state_without_crashing(tmp_path: Path) -> 
         assert _wait_until(lambda: client.get("/api/status").json()["state"] == "ERROR")
         status = client.get("/api/status").json()
         assert "rtsp://" in (status["error_message"] or "")
+        assert status["stop_reason"].startswith("error: ")

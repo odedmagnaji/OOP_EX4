@@ -16,9 +16,13 @@ VALID_MODES: tuple[RunMode, ...] = ("sim", "video", "live")
 VALID_TRACKS: tuple[TrackName, ...] = ("lab_pink", "lab_white_1", "lab_white_2")
 VALID_CONTROLLERS: tuple[ControllerName, ...] = ("pid", "pure_pursuit")
 
-MIN_THROTTLE_LIMIT: int = 130
-MAX_THROTTLE_LIMIT: int = 210
+MIN_THROTTLE_LIMIT: int = 135
+MAX_THROTTLE_LIMIT: int = 220
 DEFAULT_MAX_THROTTLE: int = 160
+
+MIN_FORWARD_THROTTLE_LIMIT: int = 128
+MAX_FORWARD_THROTTLE_LIMIT: int = 190
+DEFAULT_THROTTLE_MIN_FORWARD: int = 146
 
 MIN_TRIM_LIMIT: int = -40
 MAX_TRIM_LIMIT: int = 40
@@ -49,6 +53,7 @@ class SessionConfig:
     video_path: str = ""
     controller: ControllerName = "pid"
     max_throttle: int = DEFAULT_MAX_THROTTLE
+    throttle_min_forward: int = DEFAULT_THROTTLE_MIN_FORWARD
     trim: int = DEFAULT_TRIM
     record: bool = False
     car_ip: str = DEFAULT_CAR_IP
@@ -81,6 +86,16 @@ class SessionConfig:
             max_value=MAX_THROTTLE_LIMIT,
         )
         validate_int_bounds(
+            self.throttle_min_forward,
+            "throttle_min_forward",
+            min_value=MIN_FORWARD_THROTTLE_LIMIT,
+            max_value=MAX_FORWARD_THROTTLE_LIMIT,
+        )
+        if self.throttle_min_forward > self.max_throttle:
+            raise ConfigurationError(
+                "throttle_min_forward must be <= max_throttle."
+            )
+        validate_int_bounds(
             self.trim,
             "trim",
             min_value=MIN_TRIM_LIMIT,
@@ -107,6 +122,7 @@ class SessionStatus:
     video_path: str = ""
     controller: ControllerName = "pid"
     max_throttle: int = DEFAULT_MAX_THROTTLE
+    throttle_min_forward: int = DEFAULT_THROTTLE_MIN_FORWARD
     trim: int = DEFAULT_TRIM
     record: bool = False
     fps: float = 0.0
@@ -120,6 +136,7 @@ class SessionStatus:
     off_track_frames: int = 0
     laps_completed: int = 0
     error_message: str | None = None
+    stop_reason: str = ""
     recording_dir: str | None = None
 
     def to_dict(self) -> dict[str, str | int | float | bool | None]:
@@ -131,6 +148,7 @@ class SessionStatus:
             "video_path": self.video_path,
             "controller": self.controller,
             "max_throttle": self.max_throttle,
+            "throttle_min_forward": self.throttle_min_forward,
             "trim": self.trim,
             "record": self.record,
             "fps": round(self.fps, 2),
@@ -144,6 +162,7 @@ class SessionStatus:
             "off_track_frames": self.off_track_frames,
             "laps_completed": self.laps_completed,
             "error_message": self.error_message,
+            "stop_reason": self.stop_reason,
             "recording_dir": self.recording_dir,
         }
 

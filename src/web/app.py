@@ -18,6 +18,7 @@ from src.web.models import (
     DEFAULT_CONTROL_PORT,
     DEFAULT_MAX_THROTTLE,
     DEFAULT_RTSP_URL,
+    DEFAULT_THROTTLE_MIN_FORWARD,
     DEFAULT_TRIM,
     RunMode,
     SessionConfig,
@@ -38,6 +39,7 @@ class StartRequest(BaseModel):
     video_path: str = ""
     controller: ControllerName = "pid"
     max_throttle: int = DEFAULT_MAX_THROTTLE
+    throttle_min_forward: int = DEFAULT_THROTTLE_MIN_FORWARD
     trim: int = DEFAULT_TRIM
     record: bool = False
     car_ip: str = DEFAULT_CAR_IP
@@ -51,6 +53,7 @@ class ConfigUpdateRequest(BaseModel):
 
     controller: ControllerName | None = None
     max_throttle: int | None = None
+    throttle_min_forward: int | None = None
     trim: int | None = None
     record: bool | None = None
 
@@ -112,6 +115,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
                 video_path=req.video_path,
                 controller=req.controller,
                 max_throttle=req.max_throttle,
+                throttle_min_forward=req.throttle_min_forward,
                 trim=req.trim,
                 record=req.record,
                 car_ip=req.car_ip,
@@ -138,6 +142,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             status = pipeline.update_config(
                 controller=req.controller,
                 max_throttle=req.max_throttle,
+                throttle_min_forward=req.throttle_min_forward,
                 trim=req.trim,
                 record=req.record,
             )

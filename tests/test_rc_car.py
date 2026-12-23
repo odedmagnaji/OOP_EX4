@@ -95,6 +95,7 @@ class TestTechFPVCarConfig:
         assert cfg.steering_max == 0xC0
         assert cfg.invert_steering is False
         assert cfg.throttle_stop == 0x80
+        assert cfg.throttle_min_forward == 146
         assert cfg.throttle_max_forward == 160
         assert cfg.invert_throttle is False
         assert cfg.heartbeat_interval_sec == pytest.approx(0.05)
@@ -112,6 +113,8 @@ class TestTechFPVCarConfig:
             {"steering_max": 256},
             {"steering_min": 0x80, "steering_center": 0x80, "steering_max": 0xC0},
             {"throttle_stop": 0x85, "throttle_min_forward": 0x80, "throttle_max_forward": 0x8A},
+            {"throttle_min_forward": 127},
+            {"throttle_min_forward": 191},
             {
                 "invert_throttle": True,
                 "throttle_stop": 0x80,
@@ -132,6 +135,27 @@ class TestTechFPVCarConfig:
 
 
 class TestTechFPVPacketBuilder:
+    def test_forward_throttle_uses_deadzone_floor_and_exact_stop(self) -> None:
+        builder = TechFPVPacketBuilder()
+
+        _, stop = builder.command_to_bytes(
+            ControlCommand(wheel=50.0, speed=0.0)
+        )
+        _, small_forward = builder.command_to_bytes(
+            ControlCommand(wheel=50.0, speed=1.0)
+        )
+        _, scaled_forward = builder.command_to_bytes(
+            ControlCommand(wheel=50.0, speed=27.9)
+        )
+        _, mid_forward = builder.command_to_bytes(
+            ControlCommand(wheel=50.0, speed=50.0)
+        )
+
+        assert stop == 128
+        assert small_forward >= 146
+        assert scaled_forward == 150
+        assert mid_forward == 153
+
     def test_packet_structure_xor_checksum_and_immutability(self) -> None:
         base_before = bytes(TechFPVPacketBuilder.BASE_PACKET)
         builder = TechFPVPacketBuilder()

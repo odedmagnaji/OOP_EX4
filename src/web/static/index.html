@@ -79,6 +79,15 @@
       border-radius: 8px;
       font-size: 0.9rem;
     }
+    .status-banner {
+      display: none;
+      background: #172554;
+      border: 1px solid #3b82f6;
+      color: #bfdbfe;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 0.9rem;
+    }
     .telemetry {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
@@ -188,6 +197,7 @@
     </header>
 
     <div id="errorBanner" class="error-banner"></div>
+    <div id="stopBanner" class="status-banner" role="status"></div>
 
     <section class="telemetry" aria-label="Live Telemetry">
       <div class="metric"><div class="label">State</div><div id="mState" class="val state-IDLE">IDLE</div></div>
@@ -244,7 +254,12 @@
 
           <div class="field">
             <label for="throttleSlider">max_throttle <span id="throttleVal">160</span></label>
-            <input id="throttleSlider" type="range" min="130" max="210" step="1" value="160">
+            <input id="throttleSlider" type="range" min="135" max="220" step="1" value="160">
+          </div>
+
+          <div class="field">
+            <label for="throttleMinSlider">throttle_min_forward <span id="throttleMinVal">146</span></label>
+            <input id="throttleMinSlider" type="range" min="128" max="190" step="1" value="146">
           </div>
 
           <div class="field">
@@ -279,6 +294,8 @@
     const controllerSelect = el("controllerSelect");
     const throttleSlider = el("throttleSlider");
     const throttleVal = el("throttleVal");
+    const throttleMinSlider = el("throttleMinSlider");
+    const throttleMinVal = el("throttleMinVal");
     const trimSlider = el("trimSlider");
     const trimVal = el("trimVal");
     const recordCheck = el("recordCheck");
@@ -325,7 +342,19 @@
       el("mWheel").textContent = Number(s.wheel).toFixed(1);
       el("mSpeed").textContent = Number(s.speed).toFixed(1);
       el("mOff").textContent = String(s.off_track_frames);
+      const stopBanner = el("stopBanner");
+      stopBanner.textContent = s.stop_reason ? `Session stopped: ${s.stop_reason}` : "";
+      stopBanner.style.display = s.stop_reason ? "block" : "none";
       showError(s.error_message);
+    }
+
+    function constrainThrottleFloor() {
+      const maxForward = Math.min(190, Number(throttleSlider.value));
+      throttleMinSlider.max = String(maxForward);
+      if (Number(throttleMinSlider.value) > maxForward) {
+        throttleMinSlider.value = String(maxForward);
+        throttleMinVal.textContent = throttleMinSlider.value;
+      }
     }
 
     async function pushLiveConfig() {
@@ -333,6 +362,7 @@
         const s = await postJson("/api/config", {
           controller: controllerSelect.value,
           max_throttle: Number(throttleSlider.value),
+          throttle_min_forward: Number(throttleMinSlider.value),
           trim: Number(trimSlider.value),
           record: recordCheck.checked,
         });
@@ -351,6 +381,7 @@
           video_path: videoPathInput.value.trim(),
           controller: controllerSelect.value,
           max_throttle: Number(throttleSlider.value),
+          throttle_min_forward: Number(throttleMinSlider.value),
           trim: Number(trimSlider.value),
           record: recordCheck.checked,
         });
@@ -386,8 +417,13 @@
     recordCheck.addEventListener("change", pushLiveConfig);
     throttleSlider.addEventListener("input", () => {
       throttleVal.textContent = throttleSlider.value;
+      constrainThrottleFloor();
     });
     throttleSlider.addEventListener("change", pushLiveConfig);
+    throttleMinSlider.addEventListener("input", () => {
+      throttleMinVal.textContent = throttleMinSlider.value;
+    });
+    throttleMinSlider.addEventListener("change", pushLiveConfig);
     trimSlider.addEventListener("input", () => {
       trimVal.textContent = trimSlider.value;
     });
@@ -450,6 +486,7 @@
     }
 
     updateModeVisibility();
+    constrainThrottleFloor();
     refreshRecordings();
     pollStatus();
     setInterval(pollStatus, 500);

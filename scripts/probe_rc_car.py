@@ -194,6 +194,11 @@ def parse_args(argv: list[str] | None = None) -> ProbeOptions:
             rtsp_url=parsed.rtsp,
             steering_center=0x80 + parsed.trim,
             invert_steering=parsed.invert_steering,
+            throttle_min_forward=(
+                128
+                if parsed.invert_throttle
+                else min(146, parsed.max_throttle)
+            ),
             throttle_max_forward=parsed.max_throttle,
             invert_throttle=parsed.invert_throttle,
         )
@@ -226,6 +231,9 @@ def main(argv: list[str] | None = None) -> int:
         rtsp_url=args.rtsp,
         steering_center=center,
         invert_steering=args.invert_steering,
+        throttle_min_forward=(
+            128 if args.invert_throttle else min(146, args.max_throttle)
+        ),
         throttle_max_forward=args.max_throttle,
         invert_throttle=args.invert_throttle,
     )

@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import pytest
 
+from src.control import PIDLaneController
 from src.core import ConfigurationError, FramePacket, RaceMetrics
 from src.geom import LaneMath, PerspectiveTransformer
 from src.sim import (
@@ -148,6 +149,54 @@ def _run_lab_closed_loop(
 
 
 class TestDarkOnLightVision:
+    def test_1280_frame_rejects_wide_dark_floor_and_keeps_centerline(self) -> None:
+        frame_width, frame_height = (1280, 720)
+        profile = LabControlProfile(far_field_crop_ratio=0.0)
+        transformer, detector, _, _, _ = create_lab_pipeline(
+            (frame_width, frame_height),
+            profile=profile,
+            edge_crop_ratio=0.0,
+            use_blackhat_dark_filter=True,
+        )
+        image = np.full((frame_height, frame_width, 3), 245, dtype=np.uint8)
+        image[:, :260] = (59, 59, 59)
+
+        roi_top = 0.58
+        roi_bottom = 0.95
+        for lane_fraction in (0.30, 0.50, 0.70):
+            top_left = 0.32 + lane_fraction * (0.68 - 0.32)
+            bottom_left = 0.10 + lane_fraction * (0.90 - 0.10)
+            points = np.array(
+                [
+                    [round(top_left * frame_width), round(roi_top * frame_height)],
+                    [round(bottom_left * frame_width), round(roi_bottom * frame_height)],
+                ],
+                dtype=np.int32,
+            )
+            cv2.line(
+                image,
+                tuple(points[0]),
+                tuple(points[1]),
+                (15, 15, 15),
+                thickness=9,
+            )
+
+        geometry = detector.detect(
+            FramePacket(image=image, frame_index=0, timestamp_sec=0.0)
+        )
+        command = PIDLaneController().compute_command(
+            geometry, frame_index=0, timestamp_sec=0.0
+        )
+
+        assert geometry.confidence > 0.7
+        assert geometry.lateral_offset == pytest.approx(0.0, abs=0.08)
+        assert command.wheel == pytest.approx(50.0, abs=5.0)
+        assert transformer.bev_size == profile.bev_size
+        top_roi_point = transformer.points_to_bev(
+            np.array([[frame_width / 2.0, roi_top * frame_height]])
+        )
+        assert top_roi_point[0, 1] == pytest.approx(0.0, abs=1.0)
+
     @pytest.mark.parametrize("bg_bgr", [(242, 242, 240), (195, 175, 232)])
     def test_dark_on_light_rejects_blue_sign_glare_and_smudges(
         self, bg_bgr: tuple[int, int, int]

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+import numpy as np
+
 from src.control.pid import PIDLaneController
 from src.core.exceptions import ConfigurationError
 from src.geom.kinematics import BicycleKinematicsModel
@@ -100,6 +102,7 @@ def create_lab_pipeline(
     *,
     profile: LabControlProfile | None = None,
     edge_crop_ratio: float = 0.02,
+    use_blackhat_dark_filter: bool = False,
 ) -> tuple[
     PerspectiveTransformer,
     ClassicalLaneDetector,
@@ -107,17 +110,36 @@ def create_lab_pipeline(
     FPVOverlayRenderer,
     BicycleKinematicsModel,
 ]:
-    """Build a calibrated vision + control + kinematics pipeline for lab tracks."""
+    """Build a calibrated vision + control + kinematics pipeline for lab tracks.
+
+    Enable ``use_blackhat_dark_filter`` for live camera frames; the simulator and
+    replay pipeline keep their established segmentation behavior by default.
+    """
     cfg = profile if profile is not None else LabControlProfile()
+    source_roi = (
+        np.array(
+            [
+                [0.10, 0.95],
+                [0.90, 0.95],
+                [0.68, 0.58],
+                [0.32, 0.58],
+            ],
+            dtype=np.float32,
+        )
+        if use_blackhat_dark_filter and frame_size[1] >= 600
+        else None
+    )
     transformer = PerspectiveTransformer.from_normalized(
         frame_width=frame_size[0],
         frame_height=frame_size[1],
+        src_norm=source_roi,
         dst_margin_ratio=cfg.dst_margin_ratio,
         bev_size=cfg.bev_size,
     )
     preprocessor = LaneImagePreprocessor(
         transformer,
         track_mode="dark_on_light",
+        use_blackhat_dark_filter=use_blackhat_dark_filter,
         min_component_area=18,
         edge_crop_ratio=edge_crop_ratio,
     )

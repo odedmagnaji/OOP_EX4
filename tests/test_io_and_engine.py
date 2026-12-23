@@ -341,6 +341,8 @@ class TestRaceSessionRecorder:
 
         snapshot = frame0.image.copy()
         recorder.record_frame(frame0, image.copy(), command0)
+        with pytest.raises(InvalidFrameError, match="strictly increasing"):
+            recorder.record_frame(frame0, image, command0)
         frame1 = FramePacket(image=image, frame_index=1, timestamp_sec=0.5)
         with pytest.raises(InvalidFrameError, match="non-decreasing"):
             recorder.record_frame(
@@ -416,6 +418,71 @@ class TestRaceSessionRecorder:
 
 
 class TestRaceEngineEndToEnd:
+    def test_dropped_live_frame_indices_are_recorded_in_order(self, tmp_path: Path) -> None:
+        class JumpingFrameSource(FrameSource):
+            def __init__(self) -> None:
+                self._indices: tuple[int, ...] = (0, 33, 34, 40)
+                self._position: int = 0
+                self._closed: bool = False
+
+            @property
+            def fps(self) -> float:
+                return 30.0
+
+            @property
+            def frame_size(self) -> tuple[int, int]:
+                return (320, 240)
+
+            def read_frame(self) -> FramePacket | None:
+                if self._closed or self._position >= len(self._indices):
+                    return None
+                frame_index = self._indices[self._position]
+                self._position += 1
+                image = np.zeros((240, 320, 3), dtype=np.uint8)
+                return FramePacket(
+                    image=image,
+                    frame_index=frame_index,
+                    timestamp_sec=frame_index / self.fps,
+                    source_id="jumping-live",
+                )
+
+            def reset(self) -> None:
+                self._position = 0
+
+            def close(self) -> None:
+                self._closed = True
+
+        class StraightLaneDetector(LaneDetector):
+            def detect(self, frame: FramePacket) -> LaneGeometry:
+                center_x = float(frame.width) / 2.0
+                return LaneGeometry(
+                    centerline_points=np.array([[center_x, 200.0], [center_x, 100.0]]),
+                    poly_coeffs=np.array([0.0, 0.0, center_x]),
+                    lateral_offset=0.0,
+                    heading_error_rad=0.0,
+                    confidence=1.0,
+                )
+
+        source = JumpingFrameSource()
+        recorder = RaceSessionRecorder(
+            fps=source.fps,
+            frame_size=source.frame_size,
+            output_dir=tmp_path / "dropped_frames",
+        )
+        engine = RaceEngine(
+            source=source,
+            detector=StraightLaneDetector(),
+            controller=PIDLaneController(),
+            actuator=NullActuator(),
+            recorder=recorder,
+        )
+
+        result = engine.run()
+
+        assert result.recorded_frames == 4
+        _, rows = _read_csv_rows(recorder.telemetry_csv_path)
+        assert [row["frame"] for row in rows] == ["0", "33", "34", "40"]
+
     def test_live_stale_frame_is_skipped_when_stream_recovers(self) -> None:
         class IntermittentLiveSource(OpenCVVideoSource):
             def __init__(self) -> None:

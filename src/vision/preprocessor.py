@@ -48,13 +48,18 @@ class LaneImagePreprocessor:
         dark_v_max: int = 115,
         dark_s_max: int = 120,
         local_contrast_min: int = 28,
+        use_blackhat_dark_filter: bool = True,
         min_component_area: int = 0,
         edge_crop_ratio: float = 0.0,
         camera_matrix: np.ndarray | None = None,
         dist_coeffs: np.ndarray | None = None,
         morph_kernel_size: int = 3,
     ) -> None:
-        """Initialize the preprocessor with perspective transform, polarity, and filters."""
+        """Initialize perspective transform, track polarity, and image filters.
+
+        ``use_blackhat_dark_filter`` isolates thin dark markings from broad dark
+        regions when processing ``dark_on_light`` track frames.
+        """
         if not isinstance(transformer, PerspectiveTransformer):
             raise ConfigurationError(
                 "transformer must be an instance of PerspectiveTransformer."
@@ -88,6 +93,9 @@ class LaneImagePreprocessor:
         self._local_contrast_min = _validate_uint8_threshold(
             local_contrast_min, "local_contrast_min"
         )
+        if not isinstance(use_blackhat_dark_filter, bool):
+            raise ConfigurationError("use_blackhat_dark_filter must be a bool.")
+        self._use_blackhat_dark_filter = use_blackhat_dark_filter
         if (
             isinstance(min_component_area, bool)
             or not isinstance(min_component_area, int)
@@ -164,6 +172,9 @@ class LaneImagePreprocessor:
             )
             if morph_kernel_size > 1
             else None
+        )
+        self._blackhat_kernel = cv2.getStructuringElement(
+            cv2.MORPH_RECT, (21, 5)
         )
 
     @property
@@ -244,19 +255,28 @@ class LaneImagePreprocessor:
         s_channel = hsv[:, :, 1]
         v_channel = hsv[:, :, 2]
 
-        # Local background reference suppresses shadows/glare on white or pink mats
-        local_bg = cv2.blur(gray, (31, 31))
-        contrast = local_bg.astype(np.int16) - gray.astype(np.int16)
-
         low_sat = s_channel <= self._dark_s_max
-        direct_dark = (v_channel <= self._dark_v_max) & low_sat
-        contrast_dark = (
-            (contrast >= self._local_contrast_min)
-            & (v_channel <= min(255, self._dark_v_max + 35))
-            & low_sat
-        )
+        if self._use_blackhat_dark_filter:
+            dark_line_contrast = cv2.morphologyEx(
+                gray, cv2.MORPH_BLACKHAT, self._blackhat_kernel
+            )
+            dark_marking = (
+                (dark_line_contrast >= self._local_contrast_min)
+                & (v_channel <= min(255, self._dark_v_max + 35))
+                & low_sat
+            )
+        else:
+            local_bg = cv2.blur(gray, (31, 31))
+            contrast = local_bg.astype(np.int16) - gray.astype(np.int16)
+            direct_dark = (v_channel <= self._dark_v_max) & low_sat
+            contrast_dark = (
+                (contrast >= self._local_contrast_min)
+                & (v_channel <= min(255, self._dark_v_max + 35))
+                & low_sat
+            )
+            dark_marking = direct_dark | contrast_dark
 
-        mask = np.where(direct_dark | contrast_dark, np.uint8(255), np.uint8(0))
+        mask = np.where(dark_marking, np.uint8(255), np.uint8(0))
 
         if self._morph_kernel is not None:
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._morph_kernel)
