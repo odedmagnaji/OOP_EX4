@@ -159,7 +159,7 @@ class TestDarkOnLightVision:
             use_blackhat_dark_filter=True,
         )
         image = np.full((frame_height, frame_width, 3), 245, dtype=np.uint8)
-        image[:, :260] = (59, 59, 59)
+        image[:, :260] = (59, 45, 33)
 
         roi_top = 0.58
         roi_bottom = 0.95
@@ -177,9 +177,71 @@ class TestDarkOnLightVision:
                 image,
                 tuple(points[0]),
                 tuple(points[1]),
-                (15, 15, 15),
-                thickness=9,
+                (33, 5, 5),
+                thickness=28,
             )
+
+        line_hsv = cv2.cvtColor(
+            image[600:601, 640:641], cv2.COLOR_BGR2HSV
+        )[0, 0]
+        assert int(line_hsv[1]) > 200
+        assert int(line_hsv[2]) <= 85
+
+        identity_quad = np.array(
+            [
+                [0.0, 0.0],
+                [frame_width - 1.0, 0.0],
+                [frame_width - 1.0, frame_height - 1.0],
+                [0.0, frame_height - 1.0],
+            ],
+            dtype=np.float32,
+        )
+        identity_transformer = PerspectiveTransformer(
+            identity_quad, identity_quad, (frame_width, frame_height)
+        )
+        mask_preprocessor = LaneImagePreprocessor(
+            identity_transformer,
+            track_mode="dark_on_light",
+            use_blackhat_dark_filter=True,
+            edge_crop_ratio=0.0,
+        )
+        mask = mask_preprocessor.preprocess(
+            FramePacket(image=image, frame_index=0, timestamp_sec=0.0)
+        )
+        assert int(np.count_nonzero(mask[:, :320])) == 0
+        assert int(np.count_nonzero(mask[600:700, 350:480])) > 1000
+        assert int(np.count_nonzero(mask[600:700, 600:680])) > 1000
+        assert int(np.count_nonzero(mask[600:700, 800:930])) > 1000
+        assert int(np.count_nonzero(mask[600, 500:610])) == 0
+        assert int(np.count_nonzero(mask[600, 680:790])) == 0
+
+        wide_line_image = np.full_like(image, 245)
+        wide_line_image[:, :260] = (59, 45, 33)
+        cv2.line(
+            wide_line_image,
+            (640, 450),
+            (640, 719),
+            (33, 5, 5),
+            thickness=43,
+        )
+        wide_line_mask = mask_preprocessor.preprocess(
+            FramePacket(image=wide_line_image, frame_index=1, timestamp_sec=0.1)
+        )
+        assert int(np.count_nonzero(wide_line_mask[600:700, 610:670])) > 1000
+        assert int(np.count_nonzero(wide_line_mask[:, :320])) == 0
+
+        warped_preprocessor = LaneImagePreprocessor(
+            transformer,
+            track_mode="dark_on_light",
+            use_blackhat_dark_filter=True,
+            edge_crop_ratio=0.0,
+        )
+        warped_mask = warped_preprocessor.preprocess(
+            FramePacket(image=image, frame_index=0, timestamp_sec=0.0)
+        )
+        assert int(np.count_nonzero(warped_mask[:, :70])) == 0
+        assert int(np.count_nonzero(warped_mask[200, 95:117])) == 0
+        assert int(np.count_nonzero(warped_mask[200, 123:147])) == 0
 
         geometry = detector.detect(
             FramePacket(image=image, frame_index=0, timestamp_sec=0.0)

@@ -174,7 +174,7 @@ class LaneImagePreprocessor:
             else None
         )
         self._blackhat_kernel = cv2.getStructuringElement(
-            cv2.MORPH_RECT, (21, 5)
+            cv2.MORPH_RECT, (47, 5)
         )
 
     @property
@@ -260,10 +260,11 @@ class LaneImagePreprocessor:
             dark_line_contrast = cv2.morphologyEx(
                 gray, cv2.MORPH_BLACKHAT, self._blackhat_kernel
             )
+            dark_pixel_support = (s_channel <= self._dark_s_max) | (v_channel <= 85)
             dark_marking = (
                 (dark_line_contrast >= self._local_contrast_min)
                 & (v_channel <= min(255, self._dark_v_max + 35))
-                & low_sat
+                & dark_pixel_support
             )
         else:
             local_bg = cv2.blur(gray, (31, 31))
@@ -281,6 +282,9 @@ class LaneImagePreprocessor:
         if self._morph_kernel is not None:
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._morph_kernel)
 
+        if self._use_blackhat_dark_filter:
+            mask = self._suppress_wide_dark_runs(mask)
+
         if self._min_component_area > 0:
             num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
                 mask, connectivity=8
@@ -293,6 +297,29 @@ class LaneImagePreprocessor:
 
         return mask
 
+    @staticmethod
+    def _suppress_wide_dark_runs(mask: np.ndarray) -> np.ndarray:
+        """Remove horizontal dark runs wider than a thin marking (45 pixels)."""
+        foreground = mask > 0
+        height, width = foreground.shape
+        x_coords = np.broadcast_to(
+            np.arange(width, dtype=np.int32), (height, width)
+        )
+        starts = foreground & ~np.pad(
+            foreground[:, :-1], ((0, 0), (1, 0)), constant_values=False
+        )
+        ends = foreground & ~np.pad(
+            foreground[:, 1:], ((0, 0), (0, 1)), constant_values=False
+        )
+        start_x = np.maximum.accumulate(
+            np.where(starts, x_coords, -1), axis=1
+        )
+        end_x = np.minimum.accumulate(
+            np.where(ends, x_coords, width)[:, ::-1], axis=1
+        )[:, ::-1]
+        run_width = end_x - start_x + 1
+        return np.where(foreground & (run_width <= 45), np.uint8(255), np.uint8(0))
+
     def preprocess(self, frame: FramePacket) -> np.ndarray:
         """Optionally undistort, warp to BEV, and return the binary lane-marking mask."""
         if not isinstance(frame, FramePacket):
@@ -302,6 +329,19 @@ class LaneImagePreprocessor:
         img = frame.image
         if self._camera_matrix is not None and self._dist_coeffs is not None:
             img = cv2.undistort(img, self._camera_matrix, self._dist_coeffs)
+        if (
+            self._track_mode == "dark_on_light"
+            and self._use_blackhat_dark_filter
+        ):
+            mask = self.extract_mask(img)
+            return cv2.warpPerspective(
+                mask,
+                self._transformer.matrix,
+                self._transformer.bev_size,
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
         border_val = (255, 255, 255) if self._track_mode == "dark_on_light" else (0, 0, 0)
         bev_bgr = self._transformer.warp_to_bev(img, border_value=border_val)
         return self.extract_mask(bev_bgr)
