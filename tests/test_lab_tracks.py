@@ -359,6 +359,88 @@ class TestDarkOnLightVision:
         assert geometry.confidence > 0.8
         assert geometry.lateral_offset == pytest.approx(-1.0 / 3.0, abs=0.08)
 
+    def test_single_right_border_near_dark_floor_extrapolates_left_onto_track(
+        self,
+    ) -> None:
+        """A single right border left of midpoint must not extrapolate onto dark floor."""
+        identity = np.array(
+            [[0.0, 0.0], [239.0, 0.0], [239.0, 239.0], [0.0, 239.0]],
+            dtype=np.float32,
+        )
+        transformer = PerspectiveTransformer(identity, identity, (240, 240))
+        # White foamboard (~155) on left, dark grey tile floor (~82) on right
+        image = np.full((240, 240, 3), (155, 155, 155), dtype=np.uint8)
+        image[:, 118:] = (82, 82, 82)
+        # Right solid black border at x=92 (< midpoint 120) with a 20px white margin
+        cv2.line(image, (92, 0), (92, 239), (15, 15, 15), thickness=5)
+        # Step-edge artifact right at the foamboard-to-floor drop-off (x=118)
+        cv2.line(image, (118, 0), (118, 239), (25, 25, 25), thickness=3)
+
+        detector = ClassicalLaneDetector(
+            LaneImagePreprocessor(
+                transformer,
+                track_mode="dark_on_light",
+                use_blackhat_dark_filter=True,
+                edge_crop_ratio=0.0,
+            ),
+            LaneMath(degree=2, lookahead_ratio=0.65, half_lane_width_px=66.0),
+            window_margin_px=16,
+            min_lane_pixels=18,
+            lane_width_px=78.0,
+            min_lane_separation_px=35,
+            use_border_fusion=True,
+        )
+        geometry = detector.detect(
+            FramePacket(image=image, frame_index=0, timestamp_sec=0.0)
+        )
+        command = PIDLaneController(kp=50.0, heading_weight=2.2).compute_command(
+            geometry, frame_index=0, timestamp_sec=0.0
+        )
+
+        assert geometry.confidence > 0.5
+        assert geometry.left_points is None
+        assert geometry.right_points is not None
+        assert geometry.lateral_offset < -0.5
+        assert command.wheel < 35.0
+
+    def test_border_pair_rejects_dark_floor_interior(self) -> None:
+        """Candidate border pairs whose interior lies on dark off-board floor are rejected."""
+        identity = np.array(
+            [[0.0, 0.0], [239.0, 0.0], [239.0, 239.0], [0.0, 239.0]],
+            dtype=np.float32,
+        )
+        transformer = PerspectiveTransformer(identity, identity, (240, 240))
+        image = np.full((240, 240, 3), (155, 155, 155), dtype=np.uint8)
+        image[:, 135:] = (78, 78, 78)
+        # Real left and right borders on bright foamboard (width=76px)
+        cv2.line(image, (44, 0), (44, 239), (14, 14, 14), thickness=5)
+        cv2.line(image, (120, 0), (120, 239), (14, 14, 14), thickness=5)
+        # Spurious dark seam on the dark grey tile floor at x=196 (also width=76px from 120)
+        cv2.line(image, (196, 0), (196, 239), (14, 14, 14), thickness=5)
+
+        detector = ClassicalLaneDetector(
+            LaneImagePreprocessor(
+                transformer,
+                track_mode="dark_on_light",
+                use_blackhat_dark_filter=True,
+                edge_crop_ratio=0.0,
+            ),
+            LaneMath(degree=2, lookahead_ratio=0.65, half_lane_width_px=66.0),
+            window_margin_px=16,
+            min_lane_pixels=18,
+            lane_width_px=76.0,
+            min_lane_separation_px=35,
+            use_border_fusion=True,
+        )
+        geometry = detector.detect(
+            FramePacket(image=image, frame_index=0, timestamp_sec=0.0)
+        )
+
+        assert geometry.confidence > 0.6
+        assert geometry.is_extrapolated is False
+        # Center of (44, 120) is x=82 -> negative offset; (120, 196) would be positive
+        assert geometry.lateral_offset < -0.4
+
     def test_live_centerline_holds_and_bounds_hypothesis_switches(self) -> None:
         identity = np.array(
             [

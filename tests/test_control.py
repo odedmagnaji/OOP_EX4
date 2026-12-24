@@ -231,6 +231,25 @@ class TestPIDLaneController:
         )
         assert post_reset.wheel < 35.0
 
+    def test_high_confidence_conflicting_heading_steers_into_sharp_turn(self) -> None:
+        """High-confidence sharp curve heading must not be crushed by opposite offset."""
+        ctrl = PIDLaneController(
+            kp=50.0,
+            ki=0.15,
+            kd=2.0,
+            heading_weight=2.2,
+            min_speed=15.0,
+            max_speed=55.0,
+            heading_full_confidence=0.50,
+            conflict_heading_scale=0.35,
+        )
+        turn_in = ctrl.compute_command(
+            _make_lane(lateral_offset=0.25, heading_error_rad=-0.35, confidence=0.62),
+            frame_index=0,
+            timestamp_sec=0.0,
+        )
+        assert turn_in.wheel < 35.0
+
     def test_steering_speed_gain_slows_sharp_turns_without_affecting_straight(self) -> None:
         base = PIDLaneController(
             kp=50.0,

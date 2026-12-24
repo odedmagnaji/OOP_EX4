@@ -225,9 +225,10 @@ class PIDLaneController(DrivingController):
             heading_scale = 1.0
             derivative_scale = 1.0
 
-        if self._conflict_heading_scale < 1.0 and lane.lateral_offset * lane.heading_error_rad < 0.0 and (
-            abs(lane.lateral_offset) >= self._conflict_offset_threshold
-            or lane.confidence < self._heading_full_confidence
+        if (
+            self._conflict_heading_scale < 1.0
+            and lane.lateral_offset * lane.heading_error_rad < 0.0
+            and lane.confidence < self._heading_full_confidence
         ):
             heading_scale *= self._conflict_heading_scale
 

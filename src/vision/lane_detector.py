@@ -152,13 +152,16 @@ class ClassicalLaneDetector(LaneDetector):
             return self._empty_detection(bev_w)
 
         midpoint = bev_w // 2
-        histogram_region = (
-            binary_bev[max(0, bev_h - max(1, bev_h // 4)) :, :]
+        hist_start_y = (
+            max(0, bev_h - max(1, bev_h // 4))
             if self._use_border_fusion
-            else binary_bev[bev_h // 2 :, :]
+            else bev_h // 2
         )
+        histogram_region = binary_bev[hist_start_y:, :]
         histogram = np.sum(histogram_region > 0, axis=0)
         if int(np.max(histogram)) == 0:
+            hist_start_y = 0
+            histogram_region = binary_bev
             histogram = np.sum(binary_bev > 0, axis=0)
 
         if self._use_border_fusion:
@@ -170,8 +173,19 @@ class ClassicalLaneDetector(LaneDetector):
                         0.91 * float(bev_h - 1),
                     )
                 )
+            surface_gray: np.ndarray | None = None
+            surface_valid: np.ndarray | None = None
+            if self._preprocessor.track_mode == "dark_on_light":
+                bev_gray, valid_mask = self._preprocessor.warp_surface_to_bev(frame)
+                surface_gray = bev_gray[hist_start_y:, :]
+                surface_valid = valid_mask[hist_start_y:, :]
             left_base, right_base = self._find_border_peaks(
-                histogram, midpoint, expected_center_x=expected_center_x
+                histogram,
+                midpoint,
+                expected_center_x=expected_center_x,
+                surface_gray=surface_gray,
+                surface_valid=surface_valid,
+                binary_region=histogram_region,
             )
         else:
             left_peak_val = int(np.max(histogram[:midpoint])) if midpoint > 0 else 0
@@ -266,14 +280,41 @@ class ClassicalLaneDetector(LaneDetector):
         keep[0] = False
         return np.where(keep[labels], np.uint8(255), np.uint8(0))
 
+    @staticmethod
+    def _dark_surface_fraction(
+        surface_gray: np.ndarray,
+        surface_valid: np.ndarray,
+        binary_region: np.ndarray,
+        x_start: int,
+        x_end: int,
+        dark_threshold: float,
+    ) -> float | None:
+        """Return fraction of valid non-marking pixels in ``[x_start, x_end)`` below threshold."""
+        w = surface_gray.shape[1]
+        lo = max(0, min(w, int(x_start)))
+        hi = max(0, min(w, int(x_end)))
+        if hi - lo < 3:
+            return None
+        valid_non_tape = surface_valid[:, lo:hi] & (binary_region[:, lo:hi] == 0)
+        count = int(np.count_nonzero(valid_non_tape))
+        if count < 10:
+            return None
+        dark_count = int(
+            np.count_nonzero(surface_gray[:, lo:hi][valid_non_tape] < dark_threshold)
+        )
+        return float(dark_count) / float(count)
+
     def _find_border_peaks(
         self,
         histogram: np.ndarray,
         midpoint: int,
         *,
         expected_center_x: float | None = None,
+        surface_gray: np.ndarray | None = None,
+        surface_valid: np.ndarray | None = None,
+        binary_region: np.ndarray | None = None,
     ) -> tuple[int | None, int | None]:
-        """Find nominal-width road boundaries, preferring the previous road center."""
+        """Find nominal-width road boundaries, rejecting off-board dark floor."""
         if histogram.size == 0 or int(np.max(histogram)) == 0:
             return (None, None)
 
@@ -304,12 +345,78 @@ class ClassicalLaneDetector(LaneDetector):
         if not peaks:
             return (None, None)
 
+        dark_threshold: float | None = None
+        if (
+            surface_gray is not None
+            and surface_valid is not None
+            and binary_region is not None
+        ):
+            valid_pixels = surface_gray[surface_valid & (binary_region == 0)]
+            if valid_pixels.size >= 20:
+                track_bright = float(np.percentile(valid_pixels, 80))
+                dark_threshold = track_bright - 32.0
+
+        # Reject step-edge artifacts where an immediate exterior strip drops
+        # directly onto the dark off-board floor instead of bright track surface.
+        if (
+            dark_threshold is not None
+            and surface_gray is not None
+            and surface_valid is not None
+            and binary_region is not None
+        ):
+            filtered_peaks: list[int] = []
+            for peak in peaks:
+                left_adj = self._dark_surface_fraction(
+                    surface_gray,
+                    surface_valid,
+                    binary_region,
+                    peak - 16,
+                    peak - 4,
+                    dark_threshold,
+                )
+                right_adj = self._dark_surface_fraction(
+                    surface_gray,
+                    surface_valid,
+                    binary_region,
+                    peak + 4,
+                    peak + 16,
+                    dark_threshold,
+                )
+                left_is_floor = left_adj is not None and left_adj >= 0.60
+                right_is_floor = right_adj is not None and right_adj >= 0.60
+                if not (left_is_floor or right_is_floor):
+                    filtered_peaks.append(peak)
+            peaks = filtered_peaks
+            if not peaks:
+                return (None, None)
+
         candidate_pairs = [
             (left, right)
             for index, left in enumerate(peaks)
             for right in peaks[index + 1 :]
             if right - left >= self._min_lane_separation_px
         ]
+        if (
+            candidate_pairs
+            and dark_threshold is not None
+            and surface_gray is not None
+            and surface_valid is not None
+            and binary_region is not None
+        ):
+            valid_pairs: list[tuple[int, int]] = []
+            for left, right in candidate_pairs:
+                interior_dark = self._dark_surface_fraction(
+                    surface_gray,
+                    surface_valid,
+                    binary_region,
+                    left + 4,
+                    right - 4,
+                    dark_threshold,
+                )
+                if interior_dark is None or interior_dark < 0.25:
+                    valid_pairs.append((left, right))
+            candidate_pairs = valid_pairs
+
         if candidate_pairs:
             def pair_score(pair: tuple[int, int]) -> float:
                 center_x = (pair[0] + pair[1]) / 2.0
@@ -338,6 +445,47 @@ class ClassicalLaneDetector(LaneDetector):
                 return best_pair
 
         single = max(peaks, key=lambda peak: smooth[peak])
+        if (
+            dark_threshold is not None
+            and surface_gray is not None
+            and surface_valid is not None
+            and binary_region is not None
+        ):
+            lane_w = int(round(self._lane_width_px))
+            left_interior_dark = self._dark_surface_fraction(
+                surface_gray,
+                surface_valid,
+                binary_region,
+                single - lane_w + 4,
+                single - 4,
+                dark_threshold,
+            )
+            right_interior_dark = self._dark_surface_fraction(
+                surface_gray,
+                surface_valid,
+                binary_region,
+                single + 4,
+                single + lane_w - 4,
+                dark_threshold,
+            )
+            left_off_board = left_interior_dark is not None and left_interior_dark >= 0.25
+            right_off_board = right_interior_dark is not None and right_interior_dark >= 0.25
+            if left_off_board and right_off_board:
+                return (None, None)
+            if right_off_board and not left_off_board:
+                return (None, single)
+            if left_off_board and not right_off_board:
+                return (single, None)
+
+        if expected_center_x is not None:
+            as_left_center = float(single) + 0.5 * self._lane_width_px
+            as_right_center = float(single) - 0.5 * self._lane_width_px
+            if abs(as_left_center - expected_center_x) <= abs(
+                as_right_center - expected_center_x
+            ):
+                return (single, None)
+            return (None, single)
+
         return (single, None) if single < midpoint else (None, single)
 
     def _empty_detection(self, bev_width: int) -> LaneGeometry:

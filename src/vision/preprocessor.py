@@ -176,6 +176,7 @@ class LaneImagePreprocessor:
         self._blackhat_kernel = cv2.getStructuringElement(
             cv2.MORPH_RECT, (47, 5)
         )
+        self._valid_bev_mask_cache: dict[tuple[int, int], np.ndarray] = {}
 
     @property
     def transformer(self) -> PerspectiveTransformer:
@@ -345,3 +346,46 @@ class LaneImagePreprocessor:
         border_val = (255, 255, 255) if self._track_mode == "dark_on_light" else (0, 0, 0)
         bev_bgr = self._transformer.warp_to_bev(img, border_value=border_val)
         return self.extract_mask(bev_bgr)
+
+    def warp_surface_to_bev(self, frame: FramePacket) -> tuple[np.ndarray, np.ndarray]:
+        """Warp the frame grayscale intensity to BEV along with a valid-FOV mask.
+
+        Returns:
+            Tuple ``(bev_gray, valid_mask)`` where ``bev_gray`` is ``uint8`` in
+            BEV dimensions and ``valid_mask`` is a boolean array marking pixels
+            inside the warped camera field of view (excluding out-of-FOV padding).
+
+        Raises:
+            InvalidFrameError: If ``frame`` is not a ``FramePacket``.
+        """
+        if not isinstance(frame, FramePacket):
+            raise InvalidFrameError(
+                f"frame must be a FramePacket, got {type(frame).__name__}."
+            )
+        img = frame.image
+        if self._camera_matrix is not None and self._dist_coeffs is not None:
+            img = cv2.undistort(img, self._camera_matrix, self._dist_coeffs)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        bev_gray = cv2.warpPerspective(
+            gray,
+            self._transformer.matrix,
+            self._transformer.bev_size,
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        shape_key = (int(gray.shape[0]), int(gray.shape[1]))
+        valid_mask = self._valid_bev_mask_cache.get(shape_key)
+        if valid_mask is None:
+            ones = np.full(shape_key, 255, dtype=np.uint8)
+            warped_ones = cv2.warpPerspective(
+                ones,
+                self._transformer.matrix,
+                self._transformer.bev_size,
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            valid_mask = warped_ones > 0
+            self._valid_bev_mask_cache[shape_key] = valid_mask
+        return (bev_gray, valid_mask)

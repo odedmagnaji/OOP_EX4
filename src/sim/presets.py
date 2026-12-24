@@ -147,11 +147,16 @@ def create_lab_pipeline(
         edge_crop_ratio=edge_crop_ratio,
     )
     lane_w_px = cfg.bev_lane_width_px
+    live_lookahead_ratio = (
+        min(cfg.lookahead_ratio, 0.65)
+        if (is_live and profile is None)
+        else cfg.lookahead_ratio
+    )
     detector = ClassicalLaneDetector(
         preprocessor,
         LaneMath(
             degree=2,
-            lookahead_ratio=cfg.lookahead_ratio,
+            lookahead_ratio=live_lookahead_ratio,
             half_lane_width_px=lane_w_px * 0.85,
         ),
         window_margin_px=max(8, int(round(lane_w_px * 0.2))),
@@ -160,20 +165,20 @@ def create_lab_pipeline(
         min_lane_separation_px=max(16, int(round(lane_w_px * 0.45))),
         use_border_fusion=True,
         # Live ROI expansion is paired with continuity gating for nearby track overlaps.
-        far_field_crop_ratio=0.60 if is_live else cfg.far_field_crop_ratio,
+        far_field_crop_ratio=0.45 if is_live else cfg.far_field_crop_ratio,
         continuity_max_jump_px=20.0 if is_live else None,
     )
     controller = PIDLaneController(
         kp=cfg.kp,
         ki=cfg.ki,
         kd=cfg.kd,
-        heading_weight=1.6,
+        heading_weight=2.2 if is_live else 1.6,
         min_speed=cfg.min_speed,
         max_speed=cfg.max_speed,
         error_speed_gain=0.85 if is_live else 0.55,
         curvature_speed_gain=12.0,
         steering_speed_gain=0.55 if is_live else 0.0,
-        heading_full_confidence=0.65 if is_live else 0.0,
+        heading_full_confidence=0.50 if is_live else 0.0,
         conflict_heading_scale=0.35 if is_live else 1.0,
     )
     renderer = FPVOverlayRenderer(transformer)
