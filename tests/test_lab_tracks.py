@@ -1245,3 +1245,49 @@ class TestTurnAheadCue:
         x_weighted = float(np.polyval(coeffs_weighted, 230.0))
         x_unweighted = float(np.polyval(coeffs_unweighted, 230.0))
         assert abs(x_weighted - 90.0) <= abs(x_unweighted - 90.0) + 1e-6
+
+    def test_half_pairs_uses_dashed_vs_solid_to_pick_correct_outer_border_on_white_margin(
+        self,
+    ) -> None:
+        _, detector, _, _, _ = create_lab_pipeline(
+            (640, 360), use_blackhat_dark_filter=True
+        )
+        bev_w = 240
+        hist_h = 60
+        valid = np.ones((hist_h, bev_w), dtype=bool)
+        surf_bright = np.full((hist_h, bev_w), 210, dtype=np.uint8)
+
+        # Case A: (dashed center at x=80, solid right outer border at x=148),
+        # bright white mat on both sides, expected_center_x closer to 148 ->
+        # must still recognize x=148 as RIGHT outer border (None, 148), NOT left border!
+        bin_a = np.zeros((hist_h, bev_w), dtype=np.uint8)
+        bin_a[5:20, 78:83] = 255
+        bin_a[38:53, 78:83] = 255  # dashed at x=80
+        bin_a[:, 146:151] = 255  # solid at x=148
+        hist_a = np.sum(bin_a > 0, axis=0)
+        lb_a, rb_a = detector._find_border_peaks(
+            hist_a,
+            bev_w // 2,
+            expected_center_x=135.0,
+            surface_gray=surf_bright,
+            surface_valid=valid,
+            binary_region=bin_a,
+        )
+        assert lb_a is None and rb_a is not None and abs(rb_a - 148) <= 3
+
+        # Case B: Mirror — (solid left outer border at x=92, dashed center at x=160) ->
+        # must recognize x=92 as LEFT outer border (92, None).
+        bin_b = np.zeros((hist_h, bev_w), dtype=np.uint8)
+        bin_b[:, 90:95] = 255  # solid at x=92
+        bin_b[5:20, 158:163] = 255
+        bin_b[38:53, 158:163] = 255  # dashed at x=160
+        hist_b = np.sum(bin_b > 0, axis=0)
+        lb_b, rb_b = detector._find_border_peaks(
+            hist_b,
+            bev_w // 2,
+            expected_center_x=105.0,
+            surface_gray=surf_bright,
+            surface_valid=valid,
+            binary_region=bin_b,
+        )
+        assert lb_b is not None and rb_b is None and abs(lb_b - 92) <= 3

@@ -717,6 +717,15 @@ class ClassicalLaneDetector(LaneDetector):
                         return (None, p_right)
                     if left_is_outer and not right_is_outer:
                         return (p_left, None)
+                    if binary_region is not None:
+                        left_dashed = self._is_peak_dashed(binary_region, p_left)
+                        right_dashed = self._is_peak_dashed(binary_region, p_right)
+                        if left_dashed and not right_dashed:
+                            # (dashed center, solid right outer border) -> road center is p_left.
+                            return (None, p_right)
+                        if right_dashed and not left_dashed:
+                            # (solid left outer border, dashed center) -> road center is p_right.
+                            return (p_left, None)
                     ref_x = (
                         expected_center_x
                         if expected_center_x is not None
