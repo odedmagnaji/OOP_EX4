@@ -576,3 +576,42 @@ class TestPurePursuitController:
         stopped = ctrl.compute_command(lost, frame_index=4, timestamp_sec=4 * 0.04)
         assert stopped.wheel == pytest.approx(50.0)
         assert stopped.speed == pytest.approx(0.0)
+
+    def test_conflicting_turn_ahead_is_suppressed_and_corner_heading_boost_locks_curve(
+        self,
+    ) -> None:
+        """Opposing Turn-Ahead on turn exit must never kick wrong way; boost holds curves."""
+        from src.sim.presets import create_lab_pipeline
+
+        _, _, live_pid, _, _ = create_lab_pipeline(
+            (640, 360), use_blackhat_dark_filter=True
+        )
+        # 1. Turn-exit frame: strong left curve (-0.58 rad) with opposing RIGHT turn-ahead (+0.34).
+        exit_left = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [90.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=-0.29,
+            heading_error_rad=-0.58,
+            confidence=0.95,
+            curvature_rad_inv=0.0018,
+            turn_ahead_direction=0.34,
+            turn_ahead_strength=1.0,
+        )
+        cmd_exit = live_pid.compute_command(exit_left, frame_index=0, timestamp_sec=0.0)
+        assert cmd_exit.wheel <= 10.0
+        assert cmd_exit.speed <= 20.0
+
+        # 2. Continuous sharp curve with NO turn-ahead (e.g. second curve): boost snaps to <= 10%.
+        cont_curve = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [70.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=-0.08,
+            heading_error_rad=-0.93,
+            confidence=0.83,
+            curvature_rad_inv=0.0028,
+            turn_ahead_direction=0.0,
+            turn_ahead_strength=0.0,
+        )
+        cmd_curve = live_pid.compute_command(cont_curve, frame_index=1, timestamp_sec=0.04)
+        assert cmd_curve.wheel <= 10.0
+        assert cmd_curve.speed <= 20.0

@@ -180,7 +180,7 @@ def create_lab_pipeline(
         kd=3.5 if is_live else cfg.kd,
         heading_weight=0.9 if is_live else 1.6,
         min_speed=cfg.min_speed,
-        max_speed=cfg.max_speed,
+        max_speed=45.0 if is_live else cfg.max_speed,
         error_speed_gain=0.85 if is_live else 0.55,
         curvature_speed_gain=340.0 if is_live else 12.0,
         steering_speed_gain=0.55 if is_live else 0.0,
@@ -193,6 +193,7 @@ def create_lab_pipeline(
         turn_ahead_gain=65.0 if is_live else 0.0,
         turn_ahead_speed_gain=1.35 if is_live else 0.0,
         fast_attack_turn_threshold=0.35 if is_live else None,
+        corner_heading_boost=2.5 if is_live else 1.0,
         turn_coast_max_frames=7 if is_live else 0,
         turn_coast_speed=cfg.min_speed,
     )

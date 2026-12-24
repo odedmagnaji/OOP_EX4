@@ -61,6 +61,7 @@ class PIDLaneController(DrivingController):
         turn_ahead_gain: float = 0.0,
         turn_ahead_speed_gain: float = 0.0,
         fast_attack_turn_threshold: float | None = None,
+        corner_heading_boost: float = 1.0,
         turn_coast_max_frames: int = 0,
         turn_coast_speed: float = 15.0,
         default_dt_sec: float = 1.0 / 30.0,
@@ -193,6 +194,13 @@ class PIDLaneController(DrivingController):
         else:
             self._fast_attack_turn_threshold = None
 
+        boost = _validate_non_negative(corner_heading_boost, "corner_heading_boost")
+        if boost < 1.0:
+            raise ConfigurationError(
+                f"corner_heading_boost must be >= 1.0, got {corner_heading_boost}."
+            )
+        self._corner_heading_boost: float = boost
+
         if (
             isinstance(turn_coast_max_frames, bool)
             or not isinstance(turn_coast_max_frames, int)
@@ -307,10 +315,19 @@ class PIDLaneController(DrivingController):
                 raw_curvature,
             )
 
+        # Suppress Turn-Ahead when it conflicts with a strong detected curve heading
+        # (e.g., outer floor appearing on the inside-top during a turn exit).
+        ta_conflicts_heading = (
+            abs(lane.heading_error_rad) >= 0.25
+            and lane.turn_ahead_direction * lane.heading_error_rad < 0.0
+        )
+        effective_ta_dir = 0.0 if ta_conflicts_heading else lane.turn_ahead_direction
+        effective_ta_strength = 0.0 if ta_conflicts_heading else lane.turn_ahead_strength
+
         sharp_turn_active = (
             self._fast_attack_turn_threshold is not None
             and (
-                lane.turn_ahead_strength >= self._fast_attack_turn_threshold
+                effective_ta_strength >= self._fast_attack_turn_threshold
                 or abs(lane.heading_error_rad) >= 0.32
                 or abs(effective_curvature) >= 0.0020
             )
@@ -335,7 +352,7 @@ class PIDLaneController(DrivingController):
             heading_scale = conf_ratio * conf_ratio
             derivative_scale = conf_ratio
         else:
-            heading_scale = 1.0
+            heading_scale = self._corner_heading_boost if sharp_turn_active else 1.0
             derivative_scale = 1.0
 
         if (
@@ -349,9 +366,9 @@ class PIDLaneController(DrivingController):
         # During a confirmed sharp turn, prevent an opposing bottom lateral_offset
         # from cancelling out the turn-in heading/curvature command.
         turn_dir = (
-            math.copysign(1.0, lane.turn_ahead_direction)
-            if lane.turn_ahead_strength >= (self._fast_attack_turn_threshold or 2.0)
-            and abs(lane.turn_ahead_direction) > 1e-6
+            math.copysign(1.0, effective_ta_dir)
+            if effective_ta_strength >= (self._fast_attack_turn_threshold or 2.0)
+            and abs(effective_ta_dir) > 1e-6
             else (
                 math.copysign(1.0, lane.heading_error_rad)
                 if abs(lane.heading_error_rad) > 1e-6
@@ -393,12 +410,12 @@ class PIDLaneController(DrivingController):
         # (positive for left-bending curves, negative for right-bending curves),
         # so steering feedforward subtracts k_curvature * effective_curvature.
         curvature_feedforward = (
-            -(self._k_curvature * heading_scale) * effective_curvature
+            -(self._k_curvature * min(1.0, heading_scale)) * effective_curvature
         )
         turn_ahead_feedforward = (
             self._turn_ahead_gain
-            * lane.turn_ahead_direction
-            * lane.turn_ahead_strength
+            * effective_ta_dir
+            * effective_ta_strength
         )
 
         steering_delta = (
@@ -442,7 +459,7 @@ class PIDLaneController(DrivingController):
             self._error_speed_gain * effective_error
             + self._curvature_speed_gain * abs(effective_curvature)
             + self._steering_speed_gain * steering_effort
-            + self._turn_ahead_speed_gain * lane.turn_ahead_strength
+            + self._turn_ahead_speed_gain * effective_ta_strength
         )
         speed_span = self._max_speed - self._min_speed
         adaptive_speed = self._max_speed - min(1.0, penalty) * speed_span
