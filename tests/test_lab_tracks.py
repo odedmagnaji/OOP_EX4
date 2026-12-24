@@ -1190,19 +1190,58 @@ class TestTurnAheadCue:
         )
         assert lb_d is None and rb_d is None
 
-        # Case 3: Single peak at x=120 with bright white road on BOTH sides ->
+        # Case 3: Single DASHED peak at x=120 with bright white road on BOTH sides ->
         # identified as dashed centerline (0px shift, not shifted by 68px).
         bin_center = np.zeros((hist_h, bev_w), dtype=np.uint8)
-        bin_center[:, 118:123] = 255
+        bin_center[5:20, 118:123] = 255
+        bin_center[38:53, 118:123] = 255  # 50% vertical coverage -> dashed
         surf_bright = np.full((hist_h, bev_w), 210, dtype=np.uint8)
         hist_c = np.sum(bin_center > 0, axis=0)
         detector._single_peak_is_center = False
         lb_c, rb_c = detector._find_border_peaks(
             hist_c,
             bev_w // 2,
+            expected_center_x=118.0,
             surface_gray=surf_bright,
             surface_valid=valid,
             binary_region=bin_center,
         )
         assert lb_c is not None and rb_c is None and abs(lb_c - 120) <= 3
         assert detector._single_peak_is_center is True
+
+        # Case 4: Single SOLID peak at x=110 (< midpoint) with bright white on BOTH sides
+        # and expected_center_x=55.0 (road center to its left) -> must stay RIGHT border
+        # (None, 110) and NEVER flip to left border or dashed center.
+        bin_solid = np.zeros((hist_h, bev_w), dtype=np.uint8)
+        bin_solid[:, 108:113] = 255  # 100% vertical coverage -> solid outer border
+        hist_s = np.sum(bin_solid > 0, axis=0)
+        detector._single_peak_is_center = False
+        lb_s, rb_s = detector._find_border_peaks(
+            hist_s,
+            bev_w // 2,
+            expected_center_x=55.0,
+            surface_gray=surf_bright,
+            surface_valid=valid,
+            binary_region=bin_solid,
+        )
+        assert lb_s is None and rb_s is not None and abs(rb_s - 110) <= 3
+        assert detector._single_peak_is_center is False
+
+    def test_near_field_priority_weights_close_rows_over_far_rows(self) -> None:
+        _, detector, _, _, _ = create_lab_pipeline(
+            (640, 360), use_blackhat_dark_filter=True
+        )
+        # Points bend left near the car (y=180..239 -> x=90) while far rows (y=110..150) sit at x=150.
+        near_y = np.linspace(180.0, 239.0, 30)
+        near_x = np.full_like(near_y, 90.0)
+        far_y = np.linspace(110.0, 150.0, 30)
+        far_x = np.full_like(far_y, 150.0)
+        pts = np.column_stack((np.concatenate([near_x, far_x]), np.concatenate([near_y, far_y])))
+
+        coeffs_weighted = detector._try_fit(pts, bev_height=240)
+        coeffs_unweighted = np.polyfit(pts[:, 1], pts[:, 0], deg=2)
+        assert coeffs_weighted is not None
+        # At the bottom (y=230), weighted fit must stay closer to near_x=90 than unweighted fit.
+        x_weighted = float(np.polyval(coeffs_weighted, 230.0))
+        x_unweighted = float(np.polyval(coeffs_unweighted, 230.0))
+        assert abs(x_weighted - 90.0) <= abs(x_unweighted - 90.0) + 1e-6

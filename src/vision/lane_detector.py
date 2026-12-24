@@ -179,11 +179,23 @@ class ClassicalLaneDetector(LaneDetector):
             else bev_h // 2
         )
         histogram_region = binary_bev[hist_start_y:, :]
-        histogram = np.sum(histogram_region > 0, axis=0)
-        if int(np.max(histogram)) == 0:
+        if self._whole_road_mode and histogram_region.shape[0] > 1:
+            row_weights = np.linspace(
+                1.0, 2.5, histogram_region.shape[0], dtype=np.float64
+            )[:, None]
+            histogram = np.sum((histogram_region > 0) * row_weights, axis=0)
+        else:
+            histogram = np.sum(histogram_region > 0, axis=0)
+        if float(np.max(histogram)) <= 0.0:
             hist_start_y = 0
             histogram_region = binary_bev
-            histogram = np.sum(binary_bev > 0, axis=0)
+            if self._whole_road_mode and histogram_region.shape[0] > 1:
+                row_weights = np.linspace(
+                    1.0, 2.5, histogram_region.shape[0], dtype=np.float64
+                )[:, None]
+                histogram = np.sum((histogram_region > 0) * row_weights, axis=0)
+            else:
+                histogram = np.sum(binary_bev > 0, axis=0)
 
         turn_ahead_direction = 0.0
         turn_ahead_strength = 0.0
@@ -288,8 +300,8 @@ class ClassicalLaneDetector(LaneDetector):
             else np.empty((0, 2), dtype=np.float64)
         )
 
-        left_coeffs = self._try_fit(left_pts)
-        right_coeffs = self._try_fit(right_pts)
+        left_coeffs = self._try_fit(left_pts, bev_height=bev_h)
+        right_coeffs = self._try_fit(right_pts, bev_height=bev_h)
 
         if left_coeffs is None and right_coeffs is None:
             return self._empty_detection(bev_w)
@@ -483,7 +495,7 @@ class ClassicalLaneDetector(LaneDetector):
         binary_region: np.ndarray | None = None,
     ) -> tuple[int | None, int | None]:
         """Find nominal-width road boundaries, rejecting off-board dark floor."""
-        if histogram.size == 0 or int(np.max(histogram)) == 0:
+        if histogram.size == 0 or float(np.max(histogram)) <= 0.0:
             return (None, None)
 
         kernel = np.ones(5, dtype=np.float64) / 5.0
@@ -764,14 +776,20 @@ class ClassicalLaneDetector(LaneDetector):
             if left_off_board and not right_off_board:
                 return (single, None)
             # In whole-road mode, a single peak with bright white road on BOTH sides
-            # (neither side is off-board dark floor) is the central dashed line,
-            # not an outer border: keep it at 0px offset instead of shifting by half-road.
+            # is treated as the central dashed line (0px shift) ONLY when it exhibits
+            # dashed/interrupted vertical coverage (< 72%) and stays near the expected
+            # centerline; a continuous solid line is always an outer road border.
             if (
                 self._whole_road_mode
                 and left_interior_dark is not None
                 and right_interior_dark is not None
                 and left_interior_dark < 0.25
                 and right_interior_dark < 0.25
+                and self._is_peak_dashed(binary_region, single)
+                and (
+                    expected_center_x is None
+                    or abs(float(single) - expected_center_x) <= 35.0
+                )
             ):
                 self._single_peak_is_center = True
                 return (single, None)
@@ -995,13 +1013,40 @@ class ClassicalLaneDetector(LaneDetector):
             return np.empty((0, 2), dtype=np.float64)
         return np.column_stack((nonzero_x[merged], nonzero_y[merged])).astype(np.float64)
 
-    def _try_fit(self, points: np.ndarray) -> np.ndarray | None:
-        """Attempt polynomial fit on ``points``, returning ``None`` if insufficient."""
+    @staticmethod
+    def _is_peak_dashed(binary_region: np.ndarray, peak_x: int) -> bool:
+        """Return True if the marking around ``peak_x`` looks dashed rather than solid."""
+        if binary_region.size == 0 or binary_region.shape[0] < 6:
+            return False
+        w = binary_region.shape[1]
+        lo = max(0, int(peak_x) - 10)
+        hi = min(w, int(peak_x) + 11)
+        if hi <= lo:
+            return False
+        row_has_px = np.any(binary_region[:, lo:hi] > 0, axis=1)
+        coverage = float(np.mean(row_has_px))
+        return coverage < 0.72
+
+    def _try_fit(
+        self, points: np.ndarray, *, bev_height: int | None = None
+    ) -> np.ndarray | None:
+        """Attempt polynomial fit on ``points``, weighting near-field rows in live mode."""
         if points.shape[0] < self._min_lane_pixels:
             return None
         try:
+            if self._whole_road_mode and bev_height is not None and bev_height > 1:
+                ys = points[:, 1]
+                xs = points[:, 0]
+                if float(np.ptp(ys)) <= 1e-6:
+                    return None
+                y_norm = np.clip(ys / float(bev_height - 1), 0.0, 1.0)
+                weights = 1.0 + 2.0 * np.square(y_norm)
+                coeffs = np.polyfit(ys, xs, deg=self._lane_math.degree, w=weights)
+                if not np.all(np.isfinite(coeffs)):
+                    return None
+                return np.asarray(coeffs, dtype=np.float64)
             return self._lane_math.fit_polynomial(points, degree=self._lane_math.degree)
-        except LaneDetectionError:
+        except (LaneDetectionError, np.linalg.LinAlgError, ValueError):
             return None
 
     def _compute_confidence(
