@@ -536,3 +536,43 @@ class TestPurePursuitController:
         # Must bypass EMA/slew-rate and NOT self-cancel: snap immediately to <= 10% & <= 20%.
         assert turn_cmd.wheel <= 10.0
         assert turn_cmd.speed <= 20.0
+
+    def test_turn_coast_holds_sharp_turn_briefly_then_stops_on_sustained_loss(
+        self,
+    ) -> None:
+        """Live Turn Coast holds last sharp turn at low speed for N frames then stops."""
+        ctrl = PIDLaneController(
+            kp=26.0,
+            ki=0.0,
+            kd=0.0,
+            min_speed=15.0,
+            max_speed=55.0,
+            turn_ahead_gain=65.0,
+            turn_ahead_speed_gain=1.35,
+            fast_attack_turn_threshold=0.35,
+            turn_coast_max_frames=3,
+            turn_coast_speed=15.0,
+        )
+        sharp_left = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [110.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=-0.2,
+            heading_error_rad=-0.4,
+            confidence=0.7,
+            turn_ahead_direction=-0.9,
+            turn_ahead_strength=0.9,
+        )
+        cmd0 = ctrl.compute_command(sharp_left, frame_index=0, timestamp_sec=0.0)
+        assert cmd0.wheel <= 10.0
+
+        lost = _make_lane(confidence=0.0)
+        # Next 3 frames coast at last sharp-turn wheel and 15% speed.
+        for idx in range(1, 4):
+            c = ctrl.compute_command(lost, frame_index=idx, timestamp_sec=idx * 0.04)
+            assert c.wheel == pytest.approx(cmd0.wheel)
+            assert c.speed == pytest.approx(15.0)
+
+        # Frame 4 exceeds coast window -> immediate full stop.
+        stopped = ctrl.compute_command(lost, frame_index=4, timestamp_sec=4 * 0.04)
+        assert stopped.wheel == pytest.approx(50.0)
+        assert stopped.speed == pytest.approx(0.0)

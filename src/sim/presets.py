@@ -162,7 +162,7 @@ def create_lab_pipeline(
             half_lane_width_px=half_lane_w_px,
         ),
         window_margin_px=(
-            15 if is_live else max(8, int(round(lane_w_px * 0.2)))
+            30 if is_live else max(8, int(round(lane_w_px * 0.2)))
         ),
         min_lane_pixels=18,
         lane_width_px=lane_w_px,
@@ -170,7 +170,7 @@ def create_lab_pipeline(
         use_border_fusion=True,
         # Live ROI expansion is paired with continuity gating for nearby track overlaps.
         far_field_crop_ratio=0.45 if is_live else cfg.far_field_crop_ratio,
-        continuity_max_jump_px=18.0 if is_live else None,
+        continuity_max_jump_px=30.0 if is_live else None,
         whole_road_mode=is_live,
         dark_floor_gray_max=105.0 if is_live else None,
     )
@@ -193,6 +193,8 @@ def create_lab_pipeline(
         turn_ahead_gain=65.0 if is_live else 0.0,
         turn_ahead_speed_gain=1.35 if is_live else 0.0,
         fast_attack_turn_threshold=0.35 if is_live else None,
+        turn_coast_max_frames=7 if is_live else 0,
+        turn_coast_speed=cfg.min_speed,
     )
     renderer = FPVOverlayRenderer(transformer)
     tech_hw = TechFPVSimProfile()

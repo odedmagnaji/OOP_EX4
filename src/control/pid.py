@@ -61,6 +61,8 @@ class PIDLaneController(DrivingController):
         turn_ahead_gain: float = 0.0,
         turn_ahead_speed_gain: float = 0.0,
         fast_attack_turn_threshold: float | None = None,
+        turn_coast_max_frames: int = 0,
+        turn_coast_speed: float = 15.0,
         default_dt_sec: float = 1.0 / 30.0,
         min_dt_sec: float = 1e-4,
     ) -> None:
@@ -191,6 +193,22 @@ class PIDLaneController(DrivingController):
         else:
             self._fast_attack_turn_threshold = None
 
+        if (
+            isinstance(turn_coast_max_frames, bool)
+            or not isinstance(turn_coast_max_frames, int)
+            or turn_coast_max_frames < 0
+        ):
+            raise ConfigurationError(
+                f"turn_coast_max_frames must be an int >= 0, got {turn_coast_max_frames}."
+            )
+        self._turn_coast_max_frames: int = turn_coast_max_frames
+        coast_spd = _validate_non_negative(turn_coast_speed, "turn_coast_speed")
+        if coast_spd > 100.0:
+            raise ConfigurationError(
+                f"turn_coast_speed must be <= 100.0, got {turn_coast_speed}."
+            )
+        self._turn_coast_speed: float = coast_spd
+
         def_dt = _validate_non_negative(default_dt_sec, "default_dt_sec")
         min_dt = _validate_non_negative(min_dt_sec, "min_dt_sec")
         if def_dt <= 0.0 or min_dt <= 0.0:
@@ -203,6 +221,8 @@ class PIDLaneController(DrivingController):
         self._filtered_derivative: float = 0.0
         self._prev_timestamp_sec: float | None = None
         self._prev_wheel: float | None = None
+        self._last_sharp_turn_wheel: float | None = None
+        self._turn_coast_frames_remaining: int = 0
 
     def reset(self) -> None:
         """Reset PID integral, derivative filter, steering smoother, and timestamp memory."""
@@ -211,6 +231,8 @@ class PIDLaneController(DrivingController):
         self._filtered_derivative = 0.0
         self._prev_timestamp_sec = None
         self._prev_wheel = None
+        self._last_sharp_turn_wheel = None
+        self._turn_coast_frames_remaining = 0
 
     def compute_command(
         self,
@@ -250,6 +272,21 @@ class PIDLaneController(DrivingController):
             self._prev_error = None
             self._filtered_derivative = 0.0
             self._prev_wheel = None
+            if (
+                self._turn_coast_max_frames > 0
+                and self._last_sharp_turn_wheel is not None
+                and self._turn_coast_frames_remaining > 0
+            ):
+                self._turn_coast_frames_remaining -= 1
+                coast_speed = min(self._turn_coast_speed, self._min_speed)
+                return ControlCommand.clamped(
+                    wheel=self._last_sharp_turn_wheel,
+                    speed=coast_speed,
+                    frame_index=frame_index,
+                    timestamp_sec=ts,
+                )
+            self._last_sharp_turn_wheel = None
+            self._turn_coast_frames_remaining = 0
             if lane.confidence <= 0.0:
                 return ControlCommand.stop(frame_index=frame_index, timestamp_sec=ts)
             safety_speed = min(self._low_confidence_speed, self._min_speed)
@@ -386,6 +423,13 @@ class PIDLaneController(DrivingController):
                     )
         wheel = float(np.clip(wheel, 0.0, 100.0))
         self._prev_wheel = wheel
+        if self._turn_coast_max_frames > 0:
+            if sharp_turn_active or wheel <= 20.0 or wheel >= 80.0:
+                self._last_sharp_turn_wheel = wheel
+                self._turn_coast_frames_remaining = self._turn_coast_max_frames
+            else:
+                self._last_sharp_turn_wheel = None
+                self._turn_coast_frames_remaining = 0
 
         # Adaptive forward speed: full max_speed on straightaway, smooth slowdown on curves.
         steering_effort = min(1.0, abs(wheel - 50.0) / 50.0)
