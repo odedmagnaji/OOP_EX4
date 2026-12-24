@@ -1320,3 +1320,22 @@ class TestTurnAheadCue:
         assert detector.is_surface_calibrated is True
         assert detector.dark_floor_gray_max is not None
         assert 85.0 <= detector.dark_floor_gray_max <= 115.0
+
+    def test_clipped_solid_border_without_internal_gap_is_never_classified_as_dashed(
+        self,
+    ) -> None:
+        """A solid border clipped to <72% height has 0 internal gaps -> NOT dashed."""
+        _, detector, _, _, _ = create_lab_pipeline(
+            (640, 360), use_blackhat_dark_filter=True
+        )
+        hist_h, bev_w = 60, 240
+        # Clipped solid border occupying only bottom 30 rows (50% coverage, 0 internal gaps).
+        clipped_solid = np.zeros((hist_h, bev_w), dtype=np.uint8)
+        clipped_solid[30:60, 118:123] = 255
+        assert detector._is_peak_dashed(clipped_solid, 120) is False
+
+        # Genuine dashed line with an internal white gap (>= 3 rows) between two dashes.
+        dashed = np.zeros((hist_h, bev_w), dtype=np.uint8)
+        dashed[10:22, 118:123] = 255
+        dashed[36:50, 118:123] = 255
+        assert detector._is_peak_dashed(dashed, 120) is True

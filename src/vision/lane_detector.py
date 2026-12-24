@@ -1073,8 +1073,14 @@ class ClassicalLaneDetector(LaneDetector):
 
     @staticmethod
     def _is_peak_dashed(binary_region: np.ndarray, peak_x: int) -> bool:
-        """Return True if the marking around ``peak_x`` looks dashed rather than solid."""
-        if binary_region.size == 0 or binary_region.shape[0] < 6:
+        """Return True if the marking around ``peak_x`` has an internal dashed gap.
+
+        A continuous solid outer border clipped at the top/bottom of the BEV forms
+        a single contiguous black segment (0 internal gaps) even if its overall
+        coverage is < 72%. A genuine dashed center line must exhibit at least one
+        internal white gap (>= 3 consecutive empty rows) between two black dashes.
+        """
+        if binary_region.size == 0 or binary_region.shape[0] < 8:
             return False
         w = binary_region.shape[1]
         lo = max(0, int(peak_x) - 10)
@@ -1082,8 +1088,22 @@ class ClassicalLaneDetector(LaneDetector):
         if hi <= lo:
             return False
         row_has_px = np.any(binary_region[:, lo:hi] > 0, axis=1)
-        coverage = float(np.mean(row_has_px))
-        return coverage < 0.72
+        active_rows = np.flatnonzero(row_has_px)
+        if active_rows.size < 4:
+            return False
+        coverage = float(active_rows.size) / float(row_has_px.size)
+        if coverage >= 0.72:
+            return False
+        # Require at least one internal white gap >= 3 rows between two black segments.
+        internal = ~row_has_px[int(active_rows[0]) : int(active_rows[-1]) + 1]
+        if not np.any(internal):
+            return False
+        padded = np.concatenate(([False], internal, [False]))
+        diffs = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(diffs == 1)
+        ends = np.flatnonzero(diffs == -1)
+        max_gap = int(np.max(ends - starts)) if starts.size > 0 else 0
+        return max_gap >= 3
 
     def _try_fit(
         self, points: np.ndarray, *, bev_height: int | None = None
