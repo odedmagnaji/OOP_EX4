@@ -1224,3 +1224,49 @@ class TestRaceEngineEndToEnd:
             assert src.frame_size == (640, 360)
         finally:
             src.close()
+
+    def test_ffmpeg_rtsp_source_disables_cfr_frame_duplication(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """FFmpegRTSPVideoSource must pass -fps_mode passthrough to prevent frozen-frame floods."""
+        import io as _io
+        from src.io.video_source import FFmpegRTSPVideoSource
+
+        captured_cmd: list[str] = []
+        w, h = 16, 16
+        one_yuv = bytes([128] * (w * h * 3 // 2))
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdout = _io.BytesIO(one_yuv)
+
+            def poll(self) -> int:
+                return 0
+
+            def terminate(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        def _fake_popen(cmd: list[str], **_kwargs: object) -> _FakeProc:
+            captured_cmd.extend(cmd)
+            return _FakeProc()
+
+        monkeypatch.setattr("src.io.video_source.subprocess.Popen", _fake_popen)
+        src = FFmpegRTSPVideoSource(
+            "rtsp://127.0.0.1/live/ch00_1",
+            frame_size=(w, h),
+            fps=25.0,
+            ffmpeg_exe="ffmpeg",
+            startup_timeout_sec=1.0,
+        )
+        try:
+            assert "-fps_mode" in captured_cmd
+            idx = captured_cmd.index("-fps_mode")
+            assert captured_cmd[idx + 1] == "passthrough"
+            pkt = src.read_frame()
+            assert pkt is not None
+            assert pkt.image.shape == (h, w, 3)
+        finally:
+            src.close()

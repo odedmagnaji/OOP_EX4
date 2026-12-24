@@ -445,7 +445,7 @@ class FFmpegRTSPVideoSource(FrameSource):
         max_frame_age_sec: float | None = 0.150,
         ffmpeg_exe: str | None = None,
         startup_timeout_sec: float = 2.5,
-        rtsp_transport: str = "udp",
+        rtsp_transport: str = "tcp",
     ) -> None:
         if not isinstance(rtsp_url, str) or not rtsp_url.strip():
             raise ConfigurationError("rtsp_url must be a non-empty string.")
@@ -508,7 +508,7 @@ class FFmpegRTSPVideoSource(FrameSource):
             "-loglevel",
             "error",
             "-fflags",
-            "nobuffer",
+            "nobuffer+discardcorrupt",
             "-flags",
             "low_delay",
             "-probesize",
@@ -521,6 +521,8 @@ class FFmpegRTSPVideoSource(FrameSource):
             self._rtsp_url,
             "-vf",
             f"scale={w}:{h}",
+            "-fps_mode",
+            "passthrough",
             "-pix_fmt",
             "yuv420p",
             "-f",
