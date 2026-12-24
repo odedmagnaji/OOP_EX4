@@ -49,6 +49,8 @@ class PIDLaneController(DrivingController):
         error_speed_gain: float = 0.5,
         curvature_speed_gain: float = 25.0,
         steering_speed_gain: float = 0.0,
+        k_curvature: float = 0.0,
+        curvature_deadband: float = 0.0,
         min_confidence: float = 0.2,
         low_confidence_speed: float = 15.0,
         heading_full_confidence: float = 0.0,
@@ -94,6 +96,10 @@ class PIDLaneController(DrivingController):
         )
         self._steering_speed_gain: float = _validate_non_negative(
             steering_speed_gain, "steering_speed_gain"
+        )
+        self._k_curvature: float = _validate_non_negative(k_curvature, "k_curvature")
+        self._curvature_deadband: float = _validate_non_negative(
+            curvature_deadband, "curvature_deadband"
         )
 
         conf = _validate_non_negative(min_confidence, "min_confidence")
@@ -257,10 +263,27 @@ class PIDLaneController(DrivingController):
             + (1.0 - self._derivative_alpha) * self._filtered_derivative
         )
 
+        raw_curvature = lane.curvature_rad_inv
+        abs_curvature = abs(raw_curvature)
+        if abs_curvature <= self._curvature_deadband:
+            effective_curvature = 0.0
+        else:
+            effective_curvature = math.copysign(
+                abs_curvature - self._curvature_deadband,
+                raw_curvature,
+            )
+        # LaneMath.compute_curvature returns -d2x/dy2 / (1 + (dx/dy)^2)^1.5
+        # (positive for left-bending curves, negative for right-bending curves),
+        # so steering feedforward subtracts k_curvature * effective_curvature.
+        curvature_feedforward = (
+            -(self._k_curvature * heading_scale) * effective_curvature
+        )
+
         steering_delta = (
             self._kp * error
             + self._ki * self._integral
             + (self._kd * derivative_scale) * self._filtered_derivative
+            + curvature_feedforward
         )
         wheel = 50.0 + steering_delta
 
@@ -273,7 +296,7 @@ class PIDLaneController(DrivingController):
         )
         penalty = (
             self._error_speed_gain * effective_error
-            + self._curvature_speed_gain * abs(lane.curvature_rad_inv)
+            + self._curvature_speed_gain * abs(effective_curvature)
             + self._steering_speed_gain * steering_effort
         )
         speed_span = self._max_speed - self._min_speed

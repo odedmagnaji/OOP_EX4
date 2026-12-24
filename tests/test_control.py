@@ -273,6 +273,59 @@ class TestPIDLaneController:
             turn, 1, 0.05
         ).speed
 
+    def test_curvature_feedforward_and_deadband_steer_and_slow_into_turns(self) -> None:
+        base = PIDLaneController(
+            kp=50.0,
+            ki=0.15,
+            kd=2.0,
+            min_speed=15.0,
+            max_speed=55.0,
+            curvature_speed_gain=12.0,
+        )
+        tuned = PIDLaneController(
+            kp=50.0,
+            ki=0.15,
+            kd=2.0,
+            min_speed=15.0,
+            max_speed=55.0,
+            curvature_speed_gain=340.0,
+            k_curvature=7000.0,
+            curvature_deadband=0.0014,
+            heading_full_confidence=0.50,
+        )
+
+        # Small straight-line curvature noise inside deadband leaves steering/speed neutral
+        straight_noise = _make_lane(curvature_rad_inv=0.0010, confidence=0.75)
+        cmd_straight = tuned.compute_command(straight_noise, 0, 0.0)
+        assert cmd_straight.wheel == pytest.approx(50.0)
+        assert cmd_straight.speed == pytest.approx(55.0)
+
+        # Positive curvature_rad_inv (left bend in LaneMath convention) steers left and slows
+        tuned.reset()
+        left_bend = _make_lane(curvature_rad_inv=0.0040, confidence=0.75)
+        cmd_left = tuned.compute_command(left_bend, 1, 0.05)
+        cmd_base = base.compute_command(left_bend, 1, 0.05)
+        assert cmd_left.wheel < 35.0
+        assert cmd_left.speed < 25.0
+        assert cmd_base.wheel == pytest.approx(50.0)
+        assert cmd_left.speed < cmd_base.speed
+
+        # Negative curvature_rad_inv (right bend) steers symmetrically right
+        tuned.reset()
+        right_bend = _make_lane(curvature_rad_inv=-0.0040, confidence=0.75)
+        cmd_right = tuned.compute_command(right_bend, 2, 0.10)
+        assert (cmd_right.wheel - 50.0) == pytest.approx(50.0 - cmd_left.wheel)
+        assert cmd_right.speed == pytest.approx(cmd_left.speed)
+
+    def test_default_pid_curvature_feedforward_is_disabled_for_sim(self) -> None:
+        ctrl = PIDLaneController()
+        cmd = ctrl.compute_command(
+            _make_lane(curvature_rad_inv=0.005, confidence=1.0),
+            frame_index=0,
+            timestamp_sec=0.0,
+        )
+        assert cmd.wheel == pytest.approx(50.0)
+
 
 class TestPurePursuitController:
     def test_is_driving_controller_and_straight_driving(self) -> None:
@@ -388,6 +441,10 @@ class TestPurePursuitController:
             PIDLaneController(min_speed=80.0, max_speed=40.0)
         with pytest.raises(ConfigurationError):
             PIDLaneController(steering_speed_gain=-0.1)
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(k_curvature=-10.0)
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(curvature_deadband=-0.001)
         with pytest.raises(ConfigurationError):
             PIDLaneController(heading_full_confidence=1.2)
         with pytest.raises(ConfigurationError):

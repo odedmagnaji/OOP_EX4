@@ -147,9 +147,10 @@ def create_lab_pipeline(
         edge_crop_ratio=edge_crop_ratio,
     )
     lane_w_px = cfg.bev_lane_width_px
+    default_lookahead = LabControlProfile().lookahead_ratio
     live_lookahead_ratio = (
-        min(cfg.lookahead_ratio, 0.65)
-        if (is_live and profile is None)
+        min(cfg.lookahead_ratio, 0.63)
+        if (is_live and (profile is None or cfg.lookahead_ratio == default_lookahead))
         else cfg.lookahead_ratio
     )
     detector = ClassicalLaneDetector(
@@ -176,8 +177,10 @@ def create_lab_pipeline(
         min_speed=cfg.min_speed,
         max_speed=cfg.max_speed,
         error_speed_gain=0.85 if is_live else 0.55,
-        curvature_speed_gain=12.0,
+        curvature_speed_gain=340.0 if is_live else 12.0,
         steering_speed_gain=0.55 if is_live else 0.0,
+        k_curvature=7000.0 if is_live else 0.0,
+        curvature_deadband=0.0014 if is_live else 0.0,
         heading_full_confidence=0.50 if is_live else 0.0,
         conflict_heading_scale=0.35 if is_live else 1.0,
     )
