@@ -9,10 +9,11 @@ from fastapi.testclient import TestClient
 import numpy as np
 
 from src.core.exceptions import MediaIOError
-from src.core.interfaces import FrameSource, VehicleActuator
-from src.core.models import ControlCommand, FramePacket
+from src.core.interfaces import DrivingController, FrameSource, VehicleActuator
+from src.core.models import ControlCommand, FramePacket, LaneGeometry
 from src.io.rc_car import TechFPVActuator, TechFPVCarConfig
 from src.web import PipelineManager, create_app
+from src.web.pipeline_adapters import ArmableActuator, ArmableController
 
 
 class _FakeFrameSource(FrameSource):
@@ -321,3 +322,274 @@ def test_live_source_error_sets_error_state_without_crashing(tmp_path: Path) -> 
         status = client.get("/api/status").json()
         assert "rtsp://" in (status["error_message"] or "")
         assert status["stop_reason"].startswith("error: ")
+
+
+class _FakeLaneFrameSource(FrameSource):
+    """In-memory live source drawing clear dark lane borders so the controller drives."""
+
+    def __init__(self, width: int = 320, height: int = 240, fps: float = 20.0) -> None:
+        self._size: tuple[int, int] = (width, height)
+        self._fps: float = fps
+        self._index: int = 0
+        self._closed: bool = False
+        img = np.full((height, width, 3), 240, dtype=np.uint8)
+        # Draw two converging dark lane rails in the lower half for reliable detection.
+        for y in range(height // 2, height):
+            t = (y - height // 2) / max(1, height // 2)
+            half_w = int(38 + t * 72)
+            cx = width // 2
+            left_x = max(0, cx - half_w)
+            right_x = min(width - 1, cx + half_w)
+            img[y, max(0, left_x - 5) : min(width, left_x + 5)] = 20
+            img[y, max(0, right_x - 5) : min(width, right_x + 5)] = 20
+        self._template: np.ndarray = img
+
+    @property
+    def fps(self) -> float:
+        return self._fps
+
+    @property
+    def frame_size(self) -> tuple[int, int]:
+        return self._size
+
+    def read_frame(self) -> FramePacket | None:
+        if self._closed:
+            return None
+        idx = self._index
+        self._index += 1
+        time.sleep(0.01)
+        return FramePacket(
+            image=self._template.copy(),
+            frame_index=idx,
+            timestamp_sec=idx / self._fps,
+            source_id="fake-live-lane",
+        )
+
+    def reset(self) -> None:
+        self._index = 0
+
+    def close(self) -> None:
+        self._closed = True
+
+
+class _CountingController(DrivingController):
+    """Test double counting compute_command and reset calls."""
+
+    def __init__(self) -> None:
+        self.compute_calls: int = 0
+        self.reset_calls: int = 0
+
+    def compute_command(
+        self,
+        lane: LaneGeometry,
+        frame_index: int,
+        timestamp_sec: float,
+    ) -> ControlCommand:
+        self.compute_calls += 1
+        return ControlCommand(
+            wheel=62.0,
+            speed=40.0,
+            frame_index=frame_index,
+            timestamp_sec=timestamp_sec,
+        )
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+
+
+def test_armable_controller_and_actuator_gate_and_reset() -> None:
+    """Verify ArmableController holds STOP while disarmed and resets inner on arm()."""
+    inner_ctrl = _CountingController()
+    gated_ctrl = ArmableController(inner_ctrl, armed=False)
+    lane = LaneGeometry(
+        centerline_points=np.array([[120.0, 200.0], [120.0, 100.0]], dtype=np.float64),
+        poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+        lateral_offset=0.0,
+        heading_error_rad=0.0,
+        confidence=0.9,
+        curvature_rad_inv=0.0,
+    )
+
+    cmd_preview = gated_ctrl.compute_command(lane, 0, 0.0)
+    assert cmd_preview.speed == 0.0
+    assert cmd_preview.wheel == 50.0
+    assert inner_ctrl.compute_calls == 0
+    assert inner_ctrl.reset_calls == 0
+
+    gated_ctrl.arm()
+    assert gated_ctrl.armed is True
+    assert inner_ctrl.reset_calls == 1
+
+    cmd_drive = gated_ctrl.compute_command(lane, 1, 0.05)
+    assert cmd_drive.speed == 40.0
+    assert cmd_drive.wheel == 62.0
+    assert inner_ctrl.compute_calls == 1
+
+    fake_act = _FakeRCActuator(TechFPVCarConfig())
+    gated_act = ArmableActuator(fake_act, armed=False)
+    gated_act.apply_command(cmd_drive)
+    assert len(fake_act.commands) == 1
+    assert fake_act.commands[0].speed == 0.0
+    assert fake_act.commands[0].wheel == 50.0
+
+    gated_act.arm()
+    gated_act.apply_command(cmd_drive)
+    assert len(fake_act.commands) == 2
+    assert fake_act.commands[1].speed == 40.0
+    assert fake_act.commands[1].wheel == 62.0
+
+
+def test_live_preview_to_drive_pause_and_recording_workflow(tmp_path: Path) -> None:
+    """Verify Preview locks motors & recording, Drive resets & actuates, Pause re-locks."""
+    source_creations: list[int] = []
+    created_actuators: list[_FakeRCActuator] = []
+
+    def source_factory(_cfg) -> FrameSource:
+        source_creations.append(1)
+        return _FakeLaneFrameSource()
+
+    def actuator_factory(cfg) -> VehicleActuator:
+        act = _FakeRCActuator(
+            TechFPVCarConfig(
+                car_ip=cfg.car_ip,
+                control_port=cfg.control_port,
+                rtsp_url=cfg.rtsp_url,
+                steering_center=128 + cfg.trim,
+                throttle_min_forward=cfg.throttle_min_forward,
+                throttle_max_forward=cfg.max_throttle,
+            )
+        )
+        created_actuators.append(act)
+        return act
+
+    manager = PipelineManager(
+        outputs_root=tmp_path,
+        live_source_factory=source_factory,
+        live_actuator_factory=actuator_factory,
+    )
+    app = create_app(manager)
+    with TestClient(app) as client:
+        index_res = client.get("/")
+        assert index_res.status_code == 200
+        assert "Preview" in index_res.text
+        assert "Drive / Go" in index_res.text
+        assert "E-STOP" in index_res.text
+
+        # Start Live mode in Preview with record=True.
+        start_res = client.post(
+            "/api/start",
+            json={
+                "mode": "live",
+                "controller": "pid",
+                "record": True,
+                "start_in_preview": True,
+            },
+        )
+        assert start_res.status_code == 200
+        assert start_res.json()["state"] == "PREVIEW"
+        assert start_res.json()["motors_armed"] is False
+
+        # Wait for several preview frames & rendered overlay JPEGs.
+        assert _wait_until(
+            lambda: client.get("/api/status").json()["frame_index"] >= 5
+            and manager.get_latest_jpeg()[1] is not None
+        )
+        preview_status = client.get("/api/status").json()
+        assert preview_status["state"] == "PREVIEW"
+        assert preview_status["motors_armed"] is False
+        assert preview_status["speed"] == 0.0
+        assert preview_status["wheel"] == 50.0
+        assert preview_status["recording_dir"] is None
+
+        # Motors MUST strictly receive STOP during Preview.
+        assert len(created_actuators) == 1
+        act = created_actuators[0]
+        assert len(act.commands) >= 4
+        assert all(cmd.speed == 0.0 and cmd.wheel == 50.0 for cmd in act.commands)
+
+        # Recording must NOT have created any clips during Preview.
+        assert client.get("/api/recordings").json()["recordings"] == []
+
+        # Transition Preview -> Drive without reopening RTSP.
+        pre_drive_cmd_count = len(act.commands)
+        drive_res = client.post("/api/drive")
+        assert drive_res.status_code == 200
+        assert drive_res.json()["state"] == "RUNNING"
+        assert drive_res.json()["motors_armed"] is True
+
+        # Wait for active driving commands (speed > 0) and active recording.
+        assert _wait_until(
+            lambda: any(cmd.speed > 0.0 for cmd in act.commands[pre_drive_cmd_count:])
+            and client.get("/api/status").json()["recording_dir"] is not None
+        )
+        assert len(source_creations) == 1
+
+        # Pause back to Preview without closing RTSP.
+        pause_res = client.post("/api/pause")
+        assert pause_res.status_code == 200
+        assert pause_res.json()["state"] == "PREVIEW"
+        assert pause_res.json()["motors_armed"] is False
+        assert len(source_creations) == 1
+
+        # Recording finalized on pause and contains the drive clip.
+        recs = client.get("/api/recordings").json()["recordings"]
+        filenames = {item["filename"] for item in recs}
+        assert "original.mp4" in filenames
+        assert "overlay.mp4" in filenames
+
+        # Subsequent preview frames must strictly command STOP again.
+        post_pause_idx = len(act.commands)
+        assert _wait_until(lambda: len(act.commands) >= post_pause_idx + 3)
+        assert all(
+            cmd.speed == 0.0 and cmd.wheel == 50.0
+            for cmd in act.commands[post_pause_idx:]
+        )
+
+        # Clean stop from Preview.
+        stop_res = client.post("/api/stop")
+        assert stop_res.status_code == 200
+        assert stop_res.json()["state"] == "STOPPED"
+        assert stop_res.json()["motors_armed"] is False
+        assert stop_res.json()["stop_reason"] == "user_stop"
+        assert act.closed is True
+
+
+def test_estop_cleanly_exits_preview(tmp_path: Path) -> None:
+    """Verify E-STOP immediately terminates Preview and calls emergency_stop()."""
+    created_actuators: list[_FakeRCActuator] = []
+
+    def source_factory(_cfg) -> FrameSource:
+        return _FakeFrameSource()
+
+    def actuator_factory(cfg) -> VehicleActuator:
+        act = _FakeRCActuator(TechFPVCarConfig())
+        created_actuators.append(act)
+        return act
+
+    manager = PipelineManager(
+        outputs_root=tmp_path,
+        live_source_factory=source_factory,
+        live_actuator_factory=actuator_factory,
+    )
+    app = create_app(manager)
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/start",
+            json={"mode": "live", "start_in_preview": True},
+        )
+        assert res.status_code == 200
+        assert res.json()["state"] == "PREVIEW"
+        assert _wait_until(lambda: client.get("/api/status").json()["frame_index"] >= 3)
+
+        estop_res = client.post("/api/estop")
+        assert estop_res.status_code == 200
+        assert estop_res.json()["state"] == "STOPPED"
+        assert estop_res.json()["motors_armed"] is False
+        assert estop_res.json()["stop_reason"] == "estop"
+        assert len(created_actuators) == 1
+        assert created_actuators[0].emergency_stop_count >= 1
+        assert created_actuators[0].closed is True
+
+        # Calling /api/drive when STOPPED must return HTTP 400.
+        bad_drive = client.post("/api/drive")
+        assert bad_drive.status_code == 400

@@ -10,7 +10,7 @@ from src.core.exceptions import ConfigurationError
 RunMode = Literal["sim", "video", "live"]
 TrackName = Literal["lab_pink", "lab_white_1", "lab_white_2"]
 ControllerName = Literal["pid", "pure_pursuit"]
-SessionState = Literal["IDLE", "RUNNING", "STOPPED", "ERROR"]
+SessionState = Literal["IDLE", "PREVIEW", "RUNNING", "STOPPED", "ERROR"]
 
 VALID_MODES: tuple[RunMode, ...] = ("sim", "video", "live")
 VALID_TRACKS: tuple[TrackName, ...] = ("lab_pink", "lab_white_1", "lab_white_2")
@@ -61,6 +61,7 @@ class SessionConfig:
     control_port: int = DEFAULT_CONTROL_PORT
     rtsp_url: str = DEFAULT_RTSP_URL
     pace_realtime: bool = True
+    start_in_preview: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -113,6 +114,8 @@ class SessionConfig:
             raise ConfigurationError("rtsp_url must be a non-empty string.")
         if not isinstance(self.pace_realtime, bool):
             raise ConfigurationError("pace_realtime must be a bool.")
+        if not isinstance(self.start_in_preview, bool):
+            raise ConfigurationError("start_in_preview must be a bool.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +123,7 @@ class SessionStatus:
     """Immutable telemetry and lifecycle snapshot exposed via ``/api/status``."""
 
     state: SessionState = "IDLE"
+    motors_armed: bool = False
     mode: RunMode = "sim"
     track: TrackName = "lab_pink"
     video_path: str = ""
@@ -149,6 +153,7 @@ class SessionStatus:
         """Serialize status into a JSON-compatible dictionary."""
         return {
             "state": self.state,
+            "motors_armed": self.motors_armed,
             "mode": self.mode,
             "track": self.track,
             "video_path": self.video_path,

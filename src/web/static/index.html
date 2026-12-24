@@ -61,6 +61,15 @@
       background: var(--accent);
     }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-preview { background: #d97706; }
+    .btn-preview:hover { background: #b45309; }
+    .btn-drive {
+      background: #16a34a;
+      border: 2px solid #86efac;
+      font-size: 1.02rem;
+      padding: 10px 20px;
+    }
+    .btn-drive:hover { background: #15803d; }
     .btn-stop { background: #475569; }
     .btn-estop {
       background: var(--danger);
@@ -88,6 +97,16 @@
       border-radius: 8px;
       font-size: 0.9rem;
     }
+    .preview-banner {
+      display: none;
+      background: #451a03;
+      border: 1px solid var(--warn);
+      color: #fde68a;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 0.9rem;
+      font-weight: 600;
+    }
     .telemetry {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
@@ -102,6 +121,7 @@
     .metric .label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; }
     .metric .val { font-size: 1rem; font-weight: 700; font-variant-numeric: tabular-nums; }
     .state-IDLE { color: var(--muted); }
+    .state-PREVIEW { color: var(--warn); }
     .state-RUNNING { color: var(--ok); }
     .state-STOPPED { color: var(--warn); }
     .state-ERROR { color: var(--danger); }
@@ -190,6 +210,9 @@
     <header>
       <h1>Autonomous FPV RC Car</h1>
       <div class="actions">
+        <button id="btnPreview" type="button" class="btn-preview hidden">Preview</button>
+        <button id="btnDrive" type="button" class="btn-drive hidden">Drive / Go</button>
+        <button id="btnPause" type="button" class="btn-preview hidden">Pause to Preview</button>
         <button id="btnStart" type="button">Start</button>
         <button id="btnStop" type="button" class="btn-stop">Stop</button>
         <button id="btnEstop" type="button" class="btn-estop">E-STOP</button>
@@ -197,6 +220,9 @@
     </header>
 
     <div id="errorBanner" class="error-banner"></div>
+    <div id="previewBanner" class="preview-banner" role="status">
+      PREVIEW (MOTORS LOCKED) — Position the car on the track, verify the yellow lane overlay, then click Drive / Go.
+    </div>
     <div id="stopBanner" class="status-banner" role="status"></div>
 
     <section class="telemetry" aria-label="Live Telemetry">
@@ -308,11 +334,31 @@
     const reverseRecoveryCheck = el("reverseRecoveryCheck");
     const streamImg = el("streamImg");
     const errorBanner = el("errorBanner");
+    const previewBanner = el("previewBanner");
+    const btnPreview = el("btnPreview");
+    const btnDrive = el("btnDrive");
+    const btnPause = el("btnPause");
+    const btnStart = el("btnStart");
+
+    let currentState = "IDLE";
+    let currentSessionMode = "sim";
+
+    function updateActionButtons() {
+      const isLiveSelected = modeSelect.value === "live";
+      const inPreview = currentState === "PREVIEW";
+      const inRunning = currentState === "RUNNING";
+      btnPreview.classList.toggle("hidden", !isLiveSelected || inPreview || inRunning);
+      btnDrive.classList.toggle("hidden", !inPreview);
+      btnPause.classList.toggle("hidden", !(inRunning && currentSessionMode === "live"));
+      btnStart.classList.toggle("hidden", inPreview);
+      previewBanner.style.display = inPreview ? "block" : "none";
+    }
 
     function updateModeVisibility() {
       const m = modeSelect.value;
       trackGroup.classList.toggle("hidden", m !== "sim");
       videoGroup.classList.toggle("hidden", m !== "video");
+      updateActionButtons();
     }
 
     async function postJson(url, body) {
@@ -339,6 +385,8 @@
     }
 
     function applyStatus(s) {
+      currentState = s.state || "IDLE";
+      currentSessionMode = s.mode || modeSelect.value;
       const mState = el("mState");
       mState.textContent = s.state;
       mState.className = "val state-" + s.state;
@@ -356,6 +404,7 @@
       stopBanner.textContent = s.stop_reason ? `Session stopped: ${s.stop_reason}` : "";
       stopBanner.style.display = s.stop_reason ? "block" : "none";
       showError(s.error_message);
+      updateActionButtons();
     }
 
     function constrainThrottleFloor() {
@@ -383,20 +432,57 @@
       }
     }
 
+    function buildStartPayload(startInPreview) {
+      return {
+        mode: modeSelect.value,
+        track: trackSelect.value,
+        video_path: videoPathInput.value.trim(),
+        controller: controllerSelect.value,
+        max_throttle: Number(throttleSlider.value),
+        throttle_min_forward: Number(throttleMinSlider.value),
+        trim: Number(trimSlider.value),
+        record: recordCheck.checked,
+        reverse_recovery: reverseRecoveryCheck.checked,
+        start_in_preview: Boolean(startInPreview),
+      };
+    }
+
+    btnPreview.addEventListener("click", async () => {
+      try {
+        showError("");
+        const s = await postJson("/api/start", buildStartPayload(true));
+        applyStatus(s);
+        streamImg.src = "/stream.mjpg?t=" + Date.now();
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    btnDrive.addEventListener("click", async () => {
+      try {
+        showError("");
+        const s = await postJson("/api/drive");
+        applyStatus(s);
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    btnPause.addEventListener("click", async () => {
+      try {
+        showError("");
+        const s = await postJson("/api/pause");
+        applyStatus(s);
+        refreshRecordings();
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
     el("btnStart").addEventListener("click", async () => {
       try {
         showError("");
-        const s = await postJson("/api/start", {
-          mode: modeSelect.value,
-          track: trackSelect.value,
-          video_path: videoPathInput.value.trim(),
-          controller: controllerSelect.value,
-          max_throttle: Number(throttleSlider.value),
-          throttle_min_forward: Number(throttleMinSlider.value),
-          trim: Number(trimSlider.value),
-          record: recordCheck.checked,
-          reverse_recovery: reverseRecoveryCheck.checked,
-        });
+        const s = await postJson("/api/start", buildStartPayload(false));
         applyStatus(s);
         streamImg.src = "/stream.mjpg?t=" + Date.now();
       } catch (err) {

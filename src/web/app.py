@@ -47,6 +47,7 @@ class StartRequest(BaseModel):
     control_port: int = DEFAULT_CONTROL_PORT
     rtsp_url: str = DEFAULT_RTSP_URL
     pace_realtime: bool = True
+    start_in_preview: bool = False
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -125,10 +126,25 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
                 control_port=req.control_port,
                 rtsp_url=req.rtsp_url,
                 pace_realtime=req.pace_realtime,
+                start_in_preview=req.start_in_preview,
             )
             status = pipeline.start(cfg)
             return JSONResponse(status.to_dict())
         except (ConfigurationError, MediaIOError, RCControlError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/drive")
+    def api_drive() -> JSONResponse:
+        try:
+            return JSONResponse(pipeline.drive().to_dict())
+        except (ConfigurationError, RCControlError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/pause")
+    def api_pause() -> JSONResponse:
+        try:
+            return JSONResponse(pipeline.pause().to_dict())
+        except (ConfigurationError, RCControlError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/stop")
@@ -185,7 +201,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
                         + next_frame
                         + b"\r\n"
                     )
-                elif pipeline.get_status().state != "RUNNING":
+                elif pipeline.get_status().state not in ("RUNNING", "PREVIEW"):
                     break
 
         return StreamingResponse(

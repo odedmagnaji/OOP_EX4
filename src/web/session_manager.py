@@ -44,6 +44,8 @@ from src.web.models import (
     validate_int_bounds,
 )
 from src.web.pipeline_adapters import (
+    ArmableActuator,
+    ArmableController,
     LiveSwitchableController,
     LiveTelemetryRenderer,
     ToggleableRecorder,
@@ -117,6 +119,7 @@ class PipelineManager:
 
         self._config: SessionConfig = SessionConfig()
         self._state: SessionState = "IDLE"
+        self._motors_armed: bool = False
         self._error_message: str | None = None
         self._stop_reason: str = ""
         self._recording_dir: str | None = None
@@ -140,6 +143,8 @@ class PipelineManager:
 
         self._active_controller: LiveSwitchableController | None = None
         self._active_recovery: ReverseRecoveryController | None = None
+        self._active_armable_controller: ArmableController | None = None
+        self._active_armable_actuator: ArmableActuator | None = None
         self._active_actuator: VehicleActuator | None = None
         self._active_recorder: ToggleableRecorder | None = None
         self._active_simulator: FPVSimulator | None = None
@@ -154,11 +159,12 @@ class PipelineManager:
         with self._lock:
             frame_age_ms = (
                 max(0.0, (time.monotonic() - self._last_frame_wall) * 1000.0)
-                if self._last_frame_wall is not None and self._state == "RUNNING"
+                if self._last_frame_wall is not None and self._state in ("RUNNING", "PREVIEW")
                 else 0.0
             )
             return SessionStatus(
                 state=self._state,
+                motors_armed=self._motors_armed,
                 mode=self._config.mode,
                 track=self._config.track,
                 video_path=self._config.video_path,
@@ -219,13 +225,16 @@ class PipelineManager:
                 control_port=config.control_port,
                 rtsp_url=config.rtsp_url,
                 pace_realtime=config.pace_realtime,
+                start_in_preview=config.start_in_preview,
             )
 
         self.stop()
 
+        initial_state: SessionState = "PREVIEW" if config.start_in_preview else "RUNNING"
         with self._lock:
             self._config = config
-            self._state = "RUNNING"
+            self._state = initial_state
+            self._motors_armed = not config.start_in_preview
             self._error_message = None
             self._stop_reason = ""
             self._recording_dir = None
@@ -255,11 +264,74 @@ class PipelineManager:
 
         return self.get_status()
 
+    def drive(self) -> SessionStatus:
+        """Transition an active Preview session to Driving without reopening the stream.
+
+        Resets controller and reverse-recovery state cleanly, arms the motors,
+        and starts recording if ``record`` is enabled.
+        """
+        with self._lock:
+            if self._state == "RUNNING":
+                return self.get_status()
+            if self._state != "PREVIEW":
+                raise ConfigurationError(
+                    f"Cannot switch to drive mode from state {self._state!r}."
+                )
+            self._state = "RUNNING"
+            self._motors_armed = True
+            self._recovery_state = RecoveryState.TRACKING.value
+            self._recovery_pulses = 0
+            armable_ctrl = self._active_armable_controller
+            armable_act = self._active_armable_actuator
+            active_rec = self._active_recorder
+            should_record = self._config.record
+
+        if armable_ctrl is not None:
+            armable_ctrl.arm()
+        if armable_act is not None:
+            armable_act.arm()
+        if active_rec is not None and should_record:
+            active_rec.set_enabled(True)
+
+        return self.get_status()
+
+    def pause(self) -> SessionStatus:
+        """Return an active Driving session to Preview/Standby without closing the stream.
+
+        Immediately locks motors to neutral STOP, resets controller/recovery state,
+        and pauses recording.
+        """
+        with self._lock:
+            if self._state == "PREVIEW":
+                return self.get_status()
+            if self._state != "RUNNING":
+                raise ConfigurationError(
+                    f"Cannot switch to preview mode from state {self._state!r}."
+                )
+            self._state = "PREVIEW"
+            self._motors_armed = False
+            self._speed = 0.0
+            self._wheel = 50.0
+            self._recovery_state = RecoveryState.TRACKING.value
+            self._recovery_pulses = 0
+            armable_ctrl = self._active_armable_controller
+            armable_act = self._active_armable_actuator
+            active_rec = self._active_recorder
+
+        if armable_act is not None:
+            armable_act.disarm()
+        if armable_ctrl is not None:
+            armable_ctrl.disarm()
+        if active_rec is not None:
+            active_rec.set_enabled(False)
+
+        return self.get_status()
+
     def stop(self) -> SessionStatus:
         """Signal the active worker to stop cleanly and wait for shutdown."""
         with self._lock:
             worker = self._worker
-            should_log_stop = self._state == "RUNNING"
+            should_log_stop = self._state in ("RUNNING", "PREVIEW")
             if should_log_stop and not self._stop_reason:
                 self._stop_reason = "user_stop"
             stop_reason = self._stop_reason
@@ -276,8 +348,9 @@ class PipelineManager:
             worker.join(timeout=3.0)
 
         with self._lock:
-            if self._state == "RUNNING":
+            if self._state in ("RUNNING", "PREVIEW"):
                 self._state = "STOPPED"
+            self._motors_armed = False
             self._worker = None
 
         if should_log_stop and stop_reason:
@@ -287,8 +360,9 @@ class PipelineManager:
     def estop(self) -> SessionStatus:
         """Immediately command neutral stop (128) on the actuator and halt the run."""
         with self._lock:
-            if self._state == "RUNNING":
+            if self._state in ("RUNNING", "PREVIEW"):
                 self._stop_reason = "estop"
+            self._motors_armed = False
             actuator = self._active_actuator
             self._stop_event.set()
 
@@ -371,8 +445,10 @@ class PipelineManager:
                 control_port=cfg.control_port,
                 rtsp_url=cfg.rtsp_url,
                 pace_realtime=cfg.pace_realtime,
+                start_in_preview=cfg.start_in_preview,
             )
             self._config = updated
+            armed_now = self._motors_armed
             active_ctrl = self._active_controller
             active_recovery = self._active_recovery
             active_act = self._active_actuator
@@ -394,7 +470,7 @@ class PipelineManager:
                 if callable(update_fn):
                     update_fn(_build_rc_config(updated))
         if active_rec is not None and record is not None:
-            active_rec.set_enabled(new_record)
+            active_rec.set_enabled(new_record and armed_now)
 
         return self.get_status()
 
@@ -541,27 +617,39 @@ class PipelineManager:
                 on_frame=self._on_frame,
                 pace_interval_sec=pace_sec,
                 stop_event=self._stop_event,
-            )
-            recorder = ToggleableRecorder(
-                fps=source.fps,
-                frame_size=source.frame_size,
-                outputs_root=self._outputs_root,
-                enabled=config.record,
-                on_dir_change=self._on_recording_dir_change,
+                is_preview=self._is_preview_active,
             )
 
             with self._lock:
+                armed_now = self._motors_armed
+                armable_controller = ArmableController(
+                    active_engine_controller,
+                    armed=armed_now,
+                )
+                armable_actuator = ArmableActuator(
+                    actuator,
+                    armed=armed_now,
+                )
+                recorder = ToggleableRecorder(
+                    fps=source.fps,
+                    frame_size=source.frame_size,
+                    outputs_root=self._outputs_root,
+                    enabled=(self._config.record and armed_now),
+                    on_dir_change=self._on_recording_dir_change,
+                )
                 self._active_controller = switchable
                 self._active_recovery = recovery
-                self._active_actuator = actuator
+                self._active_armable_controller = armable_controller
+                self._active_armable_actuator = armable_actuator
+                self._active_actuator = armable_actuator
                 self._active_recorder = recorder
                 self._active_simulator = simulator
 
             engine = RaceEngine(
                 source=source,
                 detector=detector,
-                controller=active_engine_controller,
-                actuator=actuator,
+                controller=armable_controller,
+                actuator=armable_actuator,
                 renderer=renderer,
                 recorder=recorder,
                 live_frame_timeout_sec=0.75,
@@ -572,7 +660,7 @@ class PipelineManager:
             engine.run(reset_source=config.mode != "live")
 
             with self._lock:
-                if self._state == "RUNNING":
+                if self._state in ("RUNNING", "PREVIEW"):
                     if not self._stop_event.is_set():
                         if (
                             config.mode == "live"
@@ -587,6 +675,7 @@ class PipelineManager:
                     else:
                         completed_reason = ""
                     self._state = "STOPPED"
+                    self._motors_armed = False
                 else:
                     completed_reason = ""
             if completed_reason:
@@ -594,12 +683,14 @@ class PipelineManager:
         except RCControlError as exc:
             with self._lock:
                 self._state = "ERROR"
+                self._motors_armed = False
                 self._error_message = str(exc)
                 self._stop_reason = f"error: {exc}"
             _LOGGER.error("Session stopped: %s", self._stop_reason)
         except Exception as exc:
             with self._lock:
                 self._state = "ERROR"
+                self._motors_armed = False
                 self._error_message = f"{type(exc).__name__}: {exc}"
                 self._stop_reason = f"error: {type(exc).__name__}: {exc}"
             _LOGGER.exception("Session stopped: %s", self._stop_reason)
@@ -626,9 +717,15 @@ class PipelineManager:
             with self._lock:
                 self._active_controller = None
                 self._active_recovery = None
+                self._active_armable_controller = None
+                self._active_armable_actuator = None
                 self._active_actuator = None
                 self._active_recorder = None
                 self._active_simulator = None
+
+    def _is_preview_active(self) -> bool:
+        with self._lock:
+            return self._state == "PREVIEW"
 
     def _on_recording_dir_change(self, path_str: str | None) -> None:
         with self._lock:

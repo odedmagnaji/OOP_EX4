@@ -11,8 +11,14 @@ import cv2
 import numpy as np
 
 from src.core.exceptions import ConfigurationError
-from src.core.interfaces import DrivingController, FrameRenderer, TelemetrySink
+from src.core.interfaces import (
+    DrivingController,
+    FrameRenderer,
+    TelemetrySink,
+    VehicleActuator,
+)
 from src.core.models import ControlCommand, FramePacket, LaneGeometry
+from src.io.rc_car import TechFPVActuator, TechFPVCarConfig
 from src.io.recorder import RaceSessionRecorder
 from src.web.models import ControllerName, VALID_CONTROLLERS
 
@@ -81,6 +87,137 @@ class LiveSwitchableController(DrivingController):
                 controller.reset()
 
 
+class ArmableController(DrivingController):
+    """Thread-safe ``DrivingController`` gate that holds neutral STOP while disarmed."""
+
+    def __init__(
+        self,
+        inner: DrivingController,
+        *,
+        armed: bool = True,
+    ) -> None:
+        """Wrap ``inner`` controller with an arm/disarm standby gate."""
+        if not isinstance(inner, DrivingController):
+            raise ConfigurationError("inner must implement DrivingController.")
+        if not isinstance(armed, bool):
+            raise ConfigurationError("armed must be a bool.")
+        self._inner: DrivingController = inner
+        self._armed: bool = armed
+        self._lock: threading.Lock = threading.Lock()
+
+    @property
+    def armed(self) -> bool:
+        """Return whether the controller is armed to produce driving commands."""
+        with self._lock:
+            return self._armed
+
+    def arm(self) -> None:
+        """Reset inner controller state cleanly and allow driving commands."""
+        with self._lock:
+            if not self._armed:
+                self._inner.reset()
+                self._armed = True
+
+    def disarm(self) -> None:
+        """Lock controller to neutral STOP and reset inner state cleanly."""
+        with self._lock:
+            self._armed = False
+            self._inner.reset()
+
+    def compute_command(
+        self,
+        lane: LaneGeometry,
+        frame_index: int,
+        timestamp_sec: float,
+    ) -> ControlCommand:
+        """Return neutral STOP while disarmed, else delegate to ``inner``."""
+        with self._lock:
+            if not self._armed:
+                return ControlCommand.stop(
+                    frame_index=frame_index,
+                    timestamp_sec=timestamp_sec,
+                )
+            return self._inner.compute_command(lane, frame_index, timestamp_sec)
+
+    def reset(self) -> None:
+        """Reset the wrapped controller."""
+        with self._lock:
+            self._inner.reset()
+
+
+class ArmableActuator(VehicleActuator):
+    """Defense-in-depth ``VehicleActuator`` wrapper that strictly sends STOP while disarmed."""
+
+    def __init__(
+        self,
+        inner: VehicleActuator,
+        *,
+        armed: bool = True,
+    ) -> None:
+        """Wrap ``inner`` actuator with a thread-safe motor lock."""
+        if not isinstance(inner, VehicleActuator):
+            raise ConfigurationError("inner must implement VehicleActuator.")
+        if not isinstance(armed, bool):
+            raise ConfigurationError("armed must be a bool.")
+        self._inner: VehicleActuator = inner
+        self._armed: bool = armed
+        self._lock: threading.Lock = threading.Lock()
+
+    @property
+    def armed(self) -> bool:
+        """Return whether motors are armed to receive non-stop commands."""
+        with self._lock:
+            return self._armed
+
+    def arm(self) -> None:
+        """Allow driving commands to pass through to the wrapped actuator."""
+        with self._lock:
+            self._armed = True
+
+    def disarm(self) -> None:
+        """Lock motors to STOP and immediately transmit a neutral stop command."""
+        with self._lock:
+            self._armed = False
+        try:
+            self._inner.apply_command(ControlCommand.stop())
+        except Exception:
+            pass
+
+    def apply_command(self, command: ControlCommand) -> None:
+        """Forward ``command`` when armed, or strictly enforce neutral STOP when disarmed."""
+        with self._lock:
+            safe_command = (
+                command
+                if self._armed
+                else ControlCommand.stop(
+                    frame_index=command.frame_index,
+                    timestamp_sec=command.timestamp_sec,
+                )
+            )
+        self._inner.apply_command(safe_command)
+
+    def emergency_stop(self) -> None:
+        """Disarm and immediately trigger ``emergency_stop()`` on the inner actuator."""
+        with self._lock:
+            self._armed = False
+        self._inner.emergency_stop()
+
+    def update_config(self, config: TechFPVCarConfig) -> None:
+        """Forward live RC configuration updates to the wrapped actuator if supported."""
+        if isinstance(self._inner, TechFPVActuator):
+            self._inner.update_config(config)
+        else:
+            update_fn = getattr(self._inner, "update_config", None)
+            if callable(update_fn):
+                update_fn(config)
+
+    def close(self) -> None:
+        """Disarm and close the wrapped actuator."""
+        with self._lock:
+            self._armed = False
+        self._inner.close()
+
+
 FrameCallback = Callable[[np.ndarray, FramePacket, LaneGeometry | None, ControlCommand], None]
 
 
@@ -94,6 +231,7 @@ class LiveTelemetryRenderer(FrameRenderer):
         on_frame: FrameCallback,
         pace_interval_sec: float = 0.0,
         stop_event: threading.Event | None = None,
+        is_preview: Callable[[], bool] | None = None,
     ) -> None:
         """Wrap ``inner`` renderer to publish overlay frames and throttle playback if requested."""
         if not isinstance(inner, FrameRenderer):
@@ -102,6 +240,7 @@ class LiveTelemetryRenderer(FrameRenderer):
         self._on_frame: FrameCallback = on_frame
         self._pace_interval_sec: float = max(0.0, float(pace_interval_sec))
         self._stop_event: threading.Event | None = stop_event
+        self._is_preview: Callable[[], bool] | None = is_preview
         self._last_render_time: float | None = None
 
     def render(
@@ -112,6 +251,8 @@ class LiveTelemetryRenderer(FrameRenderer):
     ) -> np.ndarray:
         """Render overlay image, publish it via ``on_frame``, and apply optional pacing."""
         overlay = self._inner.render(frame, lane, command)
+        if self._is_preview is not None and self._is_preview():
+            self._draw_preview_badge(overlay)
         self._on_frame(overlay, frame, lane, command)
         if self._pace_interval_sec > 0.0:
             now = time.perf_counter()
@@ -124,6 +265,39 @@ class LiveTelemetryRenderer(FrameRenderer):
                         time.sleep(remaining)
             self._last_render_time = time.perf_counter()
         return overlay
+
+    @staticmethod
+    def _draw_preview_badge(canvas: np.ndarray) -> None:
+        """Draw a high-contrast ``PREVIEW (MOTORS LOCKED)`` badge at bottom-left."""
+        h, w = canvas.shape[:2]
+        label = "PREVIEW (MOTORS LOCKED)"
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale = 0.55 if w >= 480 else 0.45
+        thickness = 2 if w >= 480 else 1
+        (text_w, text_h), baseline = cv2.getTextSize(label, font, scale, thickness)
+        pad_x, pad_y = 10, 6
+        box_w = min(w - 12, text_w + 2 * pad_x)
+        box_h = min(h - 12, text_h + baseline + 2 * pad_y)
+        if box_w <= 20 or box_h <= 14:
+            return
+        x1 = 6
+        y2 = h - 6
+        y1 = max(6, y2 - box_h)
+        x2 = min(w - 6, x1 + box_w)
+        roi = canvas[y1:y2, x1:x2]
+        backdrop = np.full_like(roi, (18, 28, 48))
+        cv2.addWeighted(roi, 0.35, backdrop, 0.65, 0.0, dst=roi)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 180, 255), thickness=2)
+        cv2.putText(
+            canvas,
+            label,
+            (x1 + pad_x, y2 - pad_y - baseline + 2),
+            font,
+            scale,
+            (0, 215, 255),
+            thickness=thickness,
+            lineType=cv2.LINE_AA,
+        )
 
 
 class ToggleableRecorder(TelemetrySink):

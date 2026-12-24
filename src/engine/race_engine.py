@@ -258,6 +258,8 @@ class RaceEngine:
 
         wall_elapsed = max(1e-9, time.perf_counter() - wall_start)
         mean_abs_lat = abs_lat_sum / total_frames if total_frames > 0 else 0.0
+        if max_abs_lat < mean_abs_lat:
+            max_abs_lat = mean_abs_lat
         mean_fps = total_frames / wall_elapsed
 
         orig_path: Path | None = None
