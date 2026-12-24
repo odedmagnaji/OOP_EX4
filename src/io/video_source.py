@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -12,6 +13,11 @@ import cv2
 from src.core.exceptions import ConfigurationError, InvalidFrameError, MediaIOError
 from src.core.interfaces import FrameSource
 from src.core.models import FramePacket
+
+_LOW_LATENCY_FFMPEG_OPTIONS: str = (
+    "fflags;nobuffer|flags;low_delay|probesize;32768|"
+    "analyzeduration;0|max_delay;0|reorder_queue_size;0"
+)
 
 
 def _is_stream_url(source: str) -> bool:
@@ -125,6 +131,11 @@ class OpenCVVideoSource(FrameSource):
         self._stream_finished: bool = not self._is_live
         self._stream_error: MediaIOError | InvalidFrameError | None = None
         self._reader_thread: threading.Thread | None = None
+        if self._is_live and isinstance(self._raw_source, str) and _is_stream_url(self._raw_source):
+            os.environ.setdefault(
+                "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                _LOW_LATENCY_FFMPEG_OPTIONS,
+            )
         try:
             self._cap: cv2.VideoCapture = cv2.VideoCapture(self._raw_source)
         except cv2.error as exc:
@@ -137,8 +148,11 @@ class OpenCVVideoSource(FrameSource):
             if not self._cap.isOpened():
                 raise MediaIOError(f"Failed to open video source: {self._raw_source}")
 
-            if buffer_size is not None:
-                self._cap.set(cv2.CAP_PROP_BUFFERSIZE, buffer_size)
+            effective_buffer_size = (
+                buffer_size if buffer_size is not None else (1 if self._is_live else None)
+            )
+            if effective_buffer_size is not None:
+                self._cap.set(cv2.CAP_PROP_BUFFERSIZE, effective_buffer_size)
 
             reported_fps = float(self._cap.get(cv2.CAP_PROP_FPS))
             if math.isfinite(reported_fps) and reported_fps > 0.0:
@@ -269,10 +283,16 @@ class OpenCVVideoSource(FrameSource):
         return packet
 
     def _capture_live_frames(self) -> None:
+        use_grab = hasattr(self._cap, "grab") and hasattr(self._cap, "retrieve")
         try:
             while not self._closed:
                 try:
-                    ok, image = self._cap.read()
+                    if use_grab:
+                        if not self._cap.grab():
+                            break
+                        ok, image = self._cap.retrieve()
+                    else:
+                        ok, image = self._cap.read()
                 except cv2.error as exc:
                     with self._latest_lock:
                         self._stream_error = MediaIOError(

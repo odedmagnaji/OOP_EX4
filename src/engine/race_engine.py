@@ -227,13 +227,12 @@ class RaceEngine:
                     raise InvalidControlCommandError(
                         "Controller command metadata must match its source frame."
                     )
+                self._actuator.apply_command(command)
                 overlay_frame = (
                     self._renderer.render(original_frame, lane, command)
                     if self._renderer is not None
                     else original_frame.image.copy()
                 )
-
-                self._actuator.apply_command(command)
                 if self._recorder is not None:
                     self._recorder.record_frame(original_frame, overlay_frame, command)
                     recorded_frames += 1

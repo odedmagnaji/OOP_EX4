@@ -635,6 +635,7 @@ class PipelineManager:
                     frame_size=source.frame_size,
                     outputs_root=self._outputs_root,
                     enabled=(self._config.record and armed_now),
+                    async_write=(config.mode == "live"),
                     on_dir_change=self._on_recording_dir_change,
                 )
                 self._active_controller = switchable

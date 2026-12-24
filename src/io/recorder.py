@@ -6,9 +6,11 @@ import csv
 from datetime import datetime
 import math
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import TextIO
 
 import cv2
@@ -43,8 +45,17 @@ class RaceSessionRecorder(TelemetrySink):
         output_dir: str | Path | None = None,
         run_id: str | None = None,
         fourcc: str = "avc1",
+        async_write: bool = False,
+        max_queue_size: int = 8,
     ) -> None:
-        """Create the run directory and open synchronized video and CSV writers."""
+        """Create the run directory and open synchronized video and CSV writers.
+
+        Args:
+            async_write: When True, offload video/CSV encoding to a bounded
+                non-blocking background thread that drops frames when full
+                rather than stalling the control loop.
+            max_queue_size: Maximum queued frames when ``async_write=True``.
+        """
         if (
             isinstance(fps, bool)
             or not isinstance(fps, (int, float))
@@ -69,13 +80,32 @@ class RaceSessionRecorder(TelemetrySink):
             raise ConfigurationError(
                 f"fourcc must be a 4-character codec string, got {fourcc!r}."
             )
+        if not isinstance(async_write, bool):
+            raise ConfigurationError("async_write must be a bool.")
+        if (
+            isinstance(max_queue_size, bool)
+            or not isinstance(max_queue_size, int)
+            or max_queue_size < 1
+        ):
+            raise ConfigurationError(
+                f"max_queue_size must be an int >= 1, got {max_queue_size}."
+            )
 
         self._fps: float = float(fps)
         self._frame_size: tuple[int, int] = (frame_size[0], frame_size[1])
+        self._async_write: bool = async_write
+        self._max_queue_size: int = max_queue_size
         self._recorded_frames: int = 0
+        self._dropped_frames: int = 0
         self._finalized: bool = False
         self._last_frame_index: int | None = None
         self._last_timestamp_sec: float | None = None
+        self._state_lock: threading.Lock = threading.Lock()
+        self._write_queue: queue.Queue[
+            tuple[np.ndarray, np.ndarray, float, int, float, float] | None
+        ] | None = None
+        self._writer_thread: threading.Thread | None = None
+        self._writer_error: BaseException | None = None
 
         if output_dir is not None:
             self._run_dir: Path = Path(output_dir)
@@ -126,6 +156,14 @@ class RaceSessionRecorder(TelemetrySink):
             self._csv_file = self._csv_path.open("w", encoding="utf-8", newline="")
             self._csv_writer = csv.writer(self._csv_file)
             self._csv_writer.writerow(self.CSV_HEADERS)
+            if self._async_write:
+                self._write_queue = queue.Queue(maxsize=self._max_queue_size)
+                self._writer_thread = threading.Thread(
+                    target=self._writer_loop,
+                    name="race-session-recorder-writer",
+                    daemon=True,
+                )
+                self._writer_thread.start()
         except BaseException as exc:
             try:
                 self.finalize()
@@ -162,7 +200,19 @@ class RaceSessionRecorder(TelemetrySink):
     @property
     def recorded_frames(self) -> int:
         """Number of synchronized frames written so far."""
-        return self._recorded_frames
+        with self._state_lock:
+            return self._recorded_frames
+
+    @property
+    def dropped_frames(self) -> int:
+        """Number of frames dropped when ``async_write`` queue was full."""
+        with self._state_lock:
+            return self._dropped_frames
+
+    @property
+    def async_write(self) -> bool:
+        """Return True when video/CSV writing is offloaded to a background thread."""
+        return self._async_write
 
     @property
     def fps(self) -> float:
@@ -258,6 +308,57 @@ class RaceSessionRecorder(TelemetrySink):
             or self._csv_writer is None
         ):
             raise MediaIOError("Recording output handles are not open.")
+
+        if self._async_write and self._write_queue is not None:
+            with self._state_lock:
+                writer_error = self._writer_error
+            if writer_error is not None:
+                raise MediaIOError(
+                    f"Background recorder failed: {writer_error}"
+                ) from writer_error
+            payload = (
+                original_frame.image.copy(),
+                overlay_frame.copy(),
+                original_frame.timestamp_sec,
+                original_frame.frame_index,
+                command.wheel,
+                command.speed,
+            )
+            try:
+                self._write_queue.put_nowait(payload)
+            except queue.Full:
+                with self._state_lock:
+                    self._dropped_frames += 1
+            self._last_frame_index = original_frame.frame_index
+            self._last_timestamp_sec = original_frame.timestamp_sec
+            return
+
+        self._write_frame_sync(
+            original_frame.image,
+            overlay_frame,
+            original_frame.timestamp_sec,
+            original_frame.frame_index,
+            command.wheel,
+            command.speed,
+        )
+        self._last_frame_index = original_frame.frame_index
+        self._last_timestamp_sec = original_frame.timestamp_sec
+
+    def _write_frame_sync(
+        self,
+        original_image: np.ndarray,
+        overlay_image: np.ndarray,
+        timestamp_sec: float,
+        frame_index: int,
+        wheel: float,
+        speed: float,
+    ) -> None:
+        if (
+            self._original_writer is None
+            or self._overlay_writer is None
+            or self._csv_writer is None
+        ):
+            raise MediaIOError("Recording output handles are not open.")
         try:
             if (
                 not self._original_writer.isOpened()
@@ -266,25 +367,39 @@ class RaceSessionRecorder(TelemetrySink):
                 raise MediaIOError(
                     "A video writer failed before recording the next frame."
                 )
-            self._original_writer.write(original_frame.image)
-            self._overlay_writer.write(overlay_frame)
+            self._original_writer.write(original_image)
+            self._overlay_writer.write(overlay_image)
             self._csv_writer.writerow(
                 [
-                    repr(original_frame.timestamp_sec),
-                    original_frame.frame_index,
-                    repr(command.wheel),
-                    repr(command.speed),
+                    repr(timestamp_sec),
+                    frame_index,
+                    repr(wheel),
+                    repr(speed),
                 ]
             )
         except MediaIOError:
             raise
         except Exception as exc:
             raise MediaIOError(
-                f"Failed to write synchronized frame {original_frame.frame_index}."
+                f"Failed to write synchronized frame {frame_index}."
             ) from exc
-        self._recorded_frames += 1
-        self._last_frame_index = original_frame.frame_index
-        self._last_timestamp_sec = original_frame.timestamp_sec
+        with self._state_lock:
+            self._recorded_frames += 1
+
+    def _writer_loop(self) -> None:
+        """Drain queued frames and encode them off the control thread."""
+        assert self._write_queue is not None
+        while True:
+            item = self._write_queue.get()
+            if item is None:
+                return
+            try:
+                self._write_frame_sync(*item)
+            except BaseException as exc:
+                with self._state_lock:
+                    if self._writer_error is None:
+                        self._writer_error = exc
+                return
 
     def finalize(self) -> None:
         """Flush CSV buffers and close all video and CSV handles idempotently."""
@@ -293,6 +408,17 @@ class RaceSessionRecorder(TelemetrySink):
         self._finalized = True
 
         errors: list[BaseException] = []
+        if self._writer_thread is not None and self._write_queue is not None:
+            if self._writer_thread.is_alive():
+                try:
+                    self._write_queue.put(None, timeout=2.0)
+                except queue.Full:
+                    pass
+                self._writer_thread.join(timeout=10.0)
+            self._writer_thread = None
+            with self._state_lock:
+                if self._writer_error is not None:
+                    errors.append(self._writer_error)
         if self._original_writer is not None:
             try:
                 self._original_writer.release()

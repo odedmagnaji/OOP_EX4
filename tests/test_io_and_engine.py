@@ -992,3 +992,107 @@ class TestRaceEngineEndToEnd:
             rec.finalize()
             rec.finalize()
         assert rec.is_finalized
+
+    def test_async_recorder_writes_in_background_and_drops_when_full(
+        self, tmp_path: Path
+    ) -> None:
+        import time as _time
+
+        with pytest.raises(ConfigurationError):
+            RaceSessionRecorder(
+                fps=30.0,
+                frame_size=(64, 48),
+                output_dir=tmp_path / "bad_q",
+                async_write=True,
+                max_queue_size=0,
+            )
+
+        rec = RaceSessionRecorder(
+            fps=30.0,
+            frame_size=(64, 48),
+            output_dir=tmp_path / "async_run",
+            async_write=True,
+            max_queue_size=2,
+        )
+        assert rec.async_write is True
+        img = np.full((48, 64, 3), 120, dtype=np.uint8)
+        try:
+            for idx in range(6):
+                pkt = FramePacket(
+                    image=img,
+                    frame_index=idx,
+                    timestamp_sec=idx / 30.0,
+                    source_id="async_test",
+                )
+                cmd = ControlCommand(
+                    wheel=50.0,
+                    speed=25.0,
+                    frame_index=idx,
+                    timestamp_sec=idx / 30.0,
+                )
+                rec.record_frame(pkt, img.copy(), cmd)
+            # Allow background thread to drain
+            _time.sleep(0.05)
+        finally:
+            rec.finalize()
+
+        assert rec.is_finalized is True
+        assert rec.recorded_frames + rec.dropped_frames == 6
+        assert rec.recorded_frames >= 1
+        fields, rows = _read_csv_rows(rec.telemetry_csv_path)
+        assert fields == ["time", "frame", "wheel", "speed"]
+        assert len(rows) == rec.recorded_frames
+
+    def test_live_stream_source_uses_grab_retrieve_and_sets_low_latency_options(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os as _os
+        import time as _time
+
+        class _GrabCapture(_FakeVideoCapture):
+            def __init__(self, fps: float, frames: list[np.ndarray]) -> None:
+                super().__init__(fps, frames)
+                self.grab_calls: int = 0
+                self.retrieve_calls: int = 0
+                self.set_calls: list[tuple[int, float]] = []
+                self._current: np.ndarray | None = None
+
+            def grab(self) -> bool:
+                self.grab_calls += 1
+                if self._frame_index >= len(self._frames):
+                    return False
+                self._current = self._frames[self._frame_index]
+                self._frame_index += 1
+                return True
+
+            def retrieve(self) -> tuple[bool, np.ndarray | None]:
+                self.retrieve_calls += 1
+                if self._current is None:
+                    return (False, None)
+                return (True, self._current.copy())
+
+            def set(self, property_id: int, value: float) -> bool:
+                self.set_calls.append((property_id, value))
+                return super().set(property_id, value)
+
+        frames = [np.full((6, 8, 3), i * 30, dtype=np.uint8) for i in range(5)]
+        cap = _GrabCapture(25.0, frames)
+        monkeypatch.delenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", raising=False)
+        monkeypatch.setattr("src.io.video_source.cv2.VideoCapture", lambda _src: cap)
+
+        src = OpenCVVideoSource("rtsp://127.0.0.1/live/ch00_1", fallback_fps=25.0)
+        try:
+            deadline = _time.monotonic() + 1.0
+            while not src.stream_finished and _time.monotonic() < deadline:
+                _time.sleep(0.005)
+            latest = src.read_frame()
+            assert latest is not None
+            # Background grabber drained all 5 frames; consumer receives only newest (index 4).
+            assert latest.frame_index == 4
+            assert cap.grab_calls >= 5
+            assert cap.retrieve_calls == 5
+            assert (cv2.CAP_PROP_BUFFERSIZE, 1) in cap.set_calls
+            opts = _os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS", "")
+            assert "nobuffer" in opts and "low_delay" in opts
+        finally:
+            src.close()

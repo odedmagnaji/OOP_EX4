@@ -310,6 +310,7 @@ class ToggleableRecorder(TelemetrySink):
         frame_size: tuple[int, int],
         outputs_root: Path,
         enabled: bool = False,
+        async_write: bool = False,
         on_dir_change: Callable[[str | None], None] | None = None,
     ) -> None:
         """Configure lazy/toggleable session recording inside ``outputs_root``."""
@@ -317,6 +318,7 @@ class ToggleableRecorder(TelemetrySink):
         self._frame_size: tuple[int, int] = frame_size
         self._outputs_root: Path = outputs_root
         self._enabled: bool = bool(enabled)
+        self._async_write: bool = bool(async_write)
         self._on_dir_change: Callable[[str | None], None] | None = on_dir_change
         self._lock: threading.Lock = threading.Lock()
         self._inner: RaceSessionRecorder | None = None
@@ -355,6 +357,7 @@ class ToggleableRecorder(TelemetrySink):
                     fps=self._fps,
                     frame_size=self._frame_size,
                     output_dir=run_dir,
+                    async_write=self._async_write,
                 )
                 if self._on_dir_change is not None:
                     self._on_dir_change(str(run_dir))
