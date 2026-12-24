@@ -615,3 +615,19 @@ class TestPurePursuitController:
         cmd_curve = live_pid.compute_command(cont_curve, frame_index=1, timestamp_sec=0.04)
         assert cmd_curve.wheel <= 10.0
         assert cmd_curve.speed <= 20.0
+
+        # 3. Strong left lateral_offset (-0.56) with opposing RIGHT turn-ahead (+1.0)
+        # (e.g. dark couch in top-left background): Turn-Ahead must be suppressed -> steer LEFT.
+        live_pid.reset()
+        offset_conflict = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [115.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=-0.56,
+            heading_error_rad=-0.16,
+            confidence=0.74,
+            curvature_rad_inv=0.0,
+            turn_ahead_direction=1.0,
+            turn_ahead_strength=0.97,
+        )
+        cmd_conflict = live_pid.compute_command(offset_conflict, frame_index=2, timestamp_sec=0.08)
+        assert cmd_conflict.wheel < 45.0
