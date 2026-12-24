@@ -118,7 +118,7 @@ def create_lab_pipeline(
     enables temporal centerline continuity to reject adjacent-track hypotheses.
     """
     cfg = profile if profile is not None else LabControlProfile()
-    is_live = use_blackhat_dark_filter and frame_size[1] >= 600
+    is_live = use_blackhat_dark_filter and frame_size[1] >= 360
     source_roi = (
         np.array(
             [
@@ -190,6 +190,9 @@ def create_lab_pipeline(
         conflict_heading_scale=0.35 if is_live else 1.0,
         steering_smoothing_alpha=0.40 if is_live else 1.0,
         max_wheel_delta_per_frame=10.0 if is_live else None,
+        turn_ahead_gain=65.0 if is_live else 0.0,
+        turn_ahead_speed_gain=1.35 if is_live else 0.0,
+        fast_attack_turn_threshold=0.35 if is_live else None,
     )
     renderer = FPVOverlayRenderer(transformer)
     tech_hw = TechFPVSimProfile()

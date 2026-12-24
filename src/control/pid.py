@@ -58,6 +58,9 @@ class PIDLaneController(DrivingController):
         conflict_offset_threshold: float = 0.25,
         steering_smoothing_alpha: float = 1.0,
         max_wheel_delta_per_frame: float | None = None,
+        turn_ahead_gain: float = 0.0,
+        turn_ahead_speed_gain: float = 0.0,
+        fast_attack_turn_threshold: float | None = None,
         default_dt_sec: float = 1.0 / 30.0,
         min_dt_sec: float = 1e-4,
     ) -> None:
@@ -169,6 +172,25 @@ class PIDLaneController(DrivingController):
         else:
             self._max_wheel_delta_per_frame = None
 
+        self._turn_ahead_gain: float = _validate_non_negative(
+            turn_ahead_gain, "turn_ahead_gain"
+        )
+        self._turn_ahead_speed_gain: float = _validate_non_negative(
+            turn_ahead_speed_gain, "turn_ahead_speed_gain"
+        )
+        if fast_attack_turn_threshold is not None:
+            fa_thresh = _validate_non_negative(
+                fast_attack_turn_threshold, "fast_attack_turn_threshold"
+            )
+            if fa_thresh == 0.0 or fa_thresh > 1.0:
+                raise ConfigurationError(
+                    "fast_attack_turn_threshold must be in (0.0, 1.0] or None, "
+                    f"got {fast_attack_turn_threshold}."
+                )
+            self._fast_attack_turn_threshold: float | None = fa_thresh
+        else:
+            self._fast_attack_turn_threshold = None
+
         def_dt = _validate_non_negative(default_dt_sec, "default_dt_sec")
         min_dt = _validate_non_negative(min_dt_sec, "min_dt_sec")
         if def_dt <= 0.0 or min_dt <= 0.0:
@@ -238,11 +260,31 @@ class PIDLaneController(DrivingController):
                 timestamp_sec=ts,
             )
 
+        raw_curvature = lane.curvature_rad_inv
+        abs_curvature = abs(raw_curvature)
+        if abs_curvature <= self._curvature_deadband:
+            effective_curvature = 0.0
+        else:
+            effective_curvature = math.copysign(
+                abs_curvature - self._curvature_deadband,
+                raw_curvature,
+            )
+
+        sharp_turn_active = (
+            self._fast_attack_turn_threshold is not None
+            and (
+                lane.turn_ahead_strength >= self._fast_attack_turn_threshold
+                or abs(lane.heading_error_rad) >= 0.32
+                or abs(effective_curvature) >= 0.0020
+            )
+        )
+
         # Attenuate heading and derivative influence on low-confidence or
         # conflicting curved edge detections so spurious heading spikes cannot
-        # override lateral offset.
+        # override lateral offset — except during a confirmed sharp turn.
         if (
-            self._heading_full_confidence > self._min_confidence
+            not sharp_turn_active
+            and self._heading_full_confidence > self._min_confidence
             and lane.confidence < self._heading_full_confidence
         ):
             conf_ratio = float(
@@ -260,14 +302,33 @@ class PIDLaneController(DrivingController):
             derivative_scale = 1.0
 
         if (
-            self._conflict_heading_scale < 1.0
+            not sharp_turn_active
+            and self._conflict_heading_scale < 1.0
             and lane.lateral_offset * lane.heading_error_rad < 0.0
             and lane.confidence < self._heading_full_confidence
         ):
             heading_scale *= self._conflict_heading_scale
 
+        # During a confirmed sharp turn, prevent an opposing bottom lateral_offset
+        # from cancelling out the turn-in heading/curvature command.
+        turn_dir = (
+            math.copysign(1.0, lane.turn_ahead_direction)
+            if lane.turn_ahead_strength >= (self._fast_attack_turn_threshold or 2.0)
+            and abs(lane.turn_ahead_direction) > 1e-6
+            else (
+                math.copysign(1.0, lane.heading_error_rad)
+                if abs(lane.heading_error_rad) > 1e-6
+                else 0.0
+            )
+        )
+        lateral_scale = (
+            0.25
+            if (sharp_turn_active and turn_dir != 0.0 and lane.lateral_offset * turn_dir < 0.0)
+            else 1.0
+        )
+
         error = (
-            self._lateral_weight * lane.lateral_offset
+            (self._lateral_weight * lateral_scale) * lane.lateral_offset
             + (self._heading_weight * heading_scale) * lane.heading_error_rad
         )
 
@@ -291,20 +352,16 @@ class PIDLaneController(DrivingController):
             + (1.0 - self._derivative_alpha) * self._filtered_derivative
         )
 
-        raw_curvature = lane.curvature_rad_inv
-        abs_curvature = abs(raw_curvature)
-        if abs_curvature <= self._curvature_deadband:
-            effective_curvature = 0.0
-        else:
-            effective_curvature = math.copysign(
-                abs_curvature - self._curvature_deadband,
-                raw_curvature,
-            )
         # LaneMath.compute_curvature returns -d2x/dy2 / (1 + (dx/dy)^2)^1.5
         # (positive for left-bending curves, negative for right-bending curves),
         # so steering feedforward subtracts k_curvature * effective_curvature.
         curvature_feedforward = (
             -(self._k_curvature * heading_scale) * effective_curvature
+        )
+        turn_ahead_feedforward = (
+            self._turn_ahead_gain
+            * lane.turn_ahead_direction
+            * lane.turn_ahead_strength
         )
 
         steering_delta = (
@@ -312,9 +369,10 @@ class PIDLaneController(DrivingController):
             + self._ki * self._integral
             + (self._kd * derivative_scale) * self._filtered_derivative
             + curvature_feedforward
+            + turn_ahead_feedforward
         )
         wheel = float(np.clip(50.0 + steering_delta, 0.0, 100.0))
-        if self._prev_wheel is not None:
+        if self._prev_wheel is not None and not sharp_turn_active:
             if self._steering_smoothing_alpha < 1.0:
                 wheel = (
                     self._steering_smoothing_alpha * wheel
@@ -340,6 +398,7 @@ class PIDLaneController(DrivingController):
             self._error_speed_gain * effective_error
             + self._curvature_speed_gain * abs(effective_curvature)
             + self._steering_speed_gain * steering_effort
+            + self._turn_ahead_speed_gain * lane.turn_ahead_strength
         )
         speed_span = self._max_speed - self._min_speed
         adaptive_speed = self._max_speed - min(1.0, penalty) * speed_span

@@ -498,3 +498,41 @@ class TestPurePursuitController:
         )
         assert lost.wheel == pytest.approx(50.0)
         assert lost.speed == pytest.approx(0.0)
+
+    def test_fast_attack_bypasses_smoothing_and_prevents_corner_self_cancellation(
+        self,
+    ) -> None:
+        """Sharp turn / turn-ahead cue must snap immediately to full lock & low speed."""
+        import math as _math
+        from src.sim.presets import LabControlProfile, TechFPVSimProfile, create_lab_pipeline
+
+        _, _, live_pid, _, kinematics = create_lab_pipeline(
+            (640, 360), use_blackhat_dark_filter=True
+        )
+        # Verify real-car physical steering angle is calibrated to 19.0 degrees.
+        assert _math.degrees(kinematics.max_steering_rad) == pytest.approx(19.0)
+        assert TechFPVSimProfile().max_steering_deg == pytest.approx(19.0)
+        assert _math.degrees(LabControlProfile().max_steering_rad) == pytest.approx(19.0)
+
+        # Warm up on calm straight so _prev_wheel is ~50.0.
+        for idx in range(3):
+            straight = _make_lane(lateral_offset=0.0, heading_error_rad=0.0, confidence=0.8)
+            cmd = live_pid.compute_command(straight, frame_index=idx, timestamp_sec=idx * 0.04)
+            assert abs(cmd.wheel - 50.0) < 2.0
+
+        # Sudden 90-deg left curve with transient low confidence (0.29) and opposing
+        # positive bottom lateral_offset (+0.07) + active turn-ahead cue.
+        sharp_left = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [110.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=0.07,
+            heading_error_rad=-0.31,
+            confidence=0.29,
+            curvature_rad_inv=0.0045,
+            turn_ahead_direction=-0.85,
+            turn_ahead_strength=0.90,
+        )
+        turn_cmd = live_pid.compute_command(sharp_left, frame_index=3, timestamp_sec=0.12)
+        # Must bypass EMA/slew-rate and NOT self-cancel: snap immediately to <= 10% & <= 20%.
+        assert turn_cmd.wheel <= 10.0
+        assert turn_cmd.speed <= 20.0
