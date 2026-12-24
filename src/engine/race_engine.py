@@ -73,6 +73,7 @@ class RaceEngine:
         recorder: TelemetrySink | None = None,
         max_frames: int | None = None,
         live_frame_timeout_sec: float = 0.75,
+        max_frame_age_ms: float | None = None,
         stop_condition: Callable[[], bool] | None = None,
         close_source: bool = True,
         close_actuator: bool = True,
@@ -139,6 +140,15 @@ class RaceEngine:
             raise ConfigurationError(
                 "live_frame_timeout_sec must be finite and > 0.0."
             )
+        if max_frame_age_ms is not None and (
+            isinstance(max_frame_age_ms, bool)
+            or not isinstance(max_frame_age_ms, (int, float))
+            or not math.isfinite(float(max_frame_age_ms))
+            or float(max_frame_age_ms) <= 0.0
+        ):
+            raise ConfigurationError(
+                f"max_frame_age_ms must be finite and > 0.0 or None, got {max_frame_age_ms}."
+            )
         if not isinstance(close_source, bool) or not isinstance(close_actuator, bool):
             raise ConfigurationError("close_source and close_actuator must be bool values.")
         if stop_condition is not None and not callable(stop_condition):
@@ -152,6 +162,9 @@ class RaceEngine:
         self._recorder: TelemetrySink | None = recorder
         self._max_frames: int | None = max_frames
         self._live_frame_timeout_sec: float = float(live_frame_timeout_sec)
+        self._max_frame_age_ms: float | None = (
+            float(max_frame_age_ms) if max_frame_age_ms is not None else None
+        )
         self._stop_condition: Callable[[], bool] | None = stop_condition
         self._close_source: bool = close_source
         self._close_actuator: bool = close_actuator
@@ -193,11 +206,9 @@ class RaceEngine:
 
                 original_frame = self._source.read_frame()
                 if original_frame is None:
-                    if (
-                        isinstance(self._source, OpenCVVideoSource)
-                        and self._source.is_live
-                        and not self._source.stream_finished
-                    ):
+                    is_live_source = bool(getattr(self._source, "is_live", False))
+                    stream_finished = bool(getattr(self._source, "stream_finished", True))
+                    if is_live_source and not stream_finished:
                         now = time.monotonic()
                         if live_empty_since is None:
                             live_empty_since = now
@@ -208,6 +219,21 @@ class RaceEngine:
                     break
                 live_empty_since = None
                 last_frame = original_frame
+
+                if (
+                    self._max_frame_age_ms is not None
+                    and original_frame.capture_monotonic_sec is not None
+                ):
+                    age_ms = (
+                        time.monotonic() - original_frame.capture_monotonic_sec
+                    ) * 1000.0
+                    if age_ms > self._max_frame_age_ms:
+                        stale_stop = ControlCommand.stop(
+                            frame_index=original_frame.frame_index,
+                            timestamp_sec=original_frame.timestamp_sec,
+                        )
+                        self._actuator.apply_command(stale_stop)
+                        continue
 
                 lane = self._detector.detect(original_frame)
                 command = self._controller.compute_command(

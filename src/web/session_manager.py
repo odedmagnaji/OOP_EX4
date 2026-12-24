@@ -19,7 +19,7 @@ from src.core.models import ControlCommand, FramePacket, LaneGeometry
 from src.engine.race_engine import RaceEngine
 from src.io.actuators import NullActuator
 from src.io.rc_car import TechFPVActuator, TechFPVCarConfig
-from src.io.video_source import OpenCVVideoSource
+from src.io.video_source import OpenCVVideoSource, create_live_video_source
 from src.sim.fpv_camera import FPVCameraRenderer
 from src.sim.presets import (
     LabControlProfile,
@@ -56,18 +56,21 @@ LiveSourceFactory = Callable[[SessionConfig], FrameSource]
 LiveActuatorFactory = Callable[[SessionConfig], VehicleActuator]
 
 _SIM_FRAME_SIZE: tuple[int, int] = (320, 240)
+_LIVE_FRAME_SIZE: tuple[int, int] = (640, 360)
+_LIVE_MAX_FRAME_AGE_MS: float = 150.0
 _WHEELBASE_M: float = 0.044
 _MAX_STEERING_DEG: float = 19.0
 _LOGGER = logging.getLogger(__name__)
 
 
 def _default_live_source_factory(config: SessionConfig) -> FrameSource:
-    """Open the live RTSP/UDP camera stream with 150 ms stale-frame skip."""
-    return OpenCVVideoSource(
+    """Open the live RTSP/UDP camera stream at 640x360 with 150 ms stale-frame skip."""
+    return create_live_video_source(
         config.rtsp_url,
+        target_size=_LIVE_FRAME_SIZE,
         fallback_fps=25.0,
-        buffer_size=1,
-        max_frame_age_sec=0.150,
+        max_frame_age_sec=_LIVE_MAX_FRAME_AGE_MS / 1000.0,
+        prefer_ffmpeg_pipe=True,
     )
 
 
@@ -125,6 +128,8 @@ class PipelineManager:
         self._recording_dir: str | None = None
 
         self._fps: float = 0.0
+        self._loop_ms: float = 0.0
+        self._frame_age_ms: float = 0.0
         self._frame_index: int = 0
         self._last_frame_index: int | None = None
         self._last_frame_wall: float | None = None
@@ -139,7 +144,10 @@ class PipelineManager:
         self._recovery_pulses: int = 0
 
         self._frame_seq: int = 0
+        self._latest_overlay: np.ndarray | None = None
         self._latest_jpeg: bytes | None = None
+        self._latest_jpeg_seq: int = -1
+        self._active_base_renderer: object | None = None
 
         self._active_controller: LiveSwitchableController | None = None
         self._active_recovery: ReverseRecoveryController | None = None
@@ -158,9 +166,13 @@ class PipelineManager:
         """Return an immutable snapshot of the current session state and telemetry."""
         with self._lock:
             frame_age_ms = (
-                max(0.0, (time.monotonic() - self._last_frame_wall) * 1000.0)
-                if self._last_frame_wall is not None and self._state in ("RUNNING", "PREVIEW")
-                else 0.0
+                self._frame_age_ms
+                if self._frame_age_ms > 0.0
+                else (
+                    max(0.0, (time.monotonic() - self._last_frame_wall) * 1000.0)
+                    if self._last_frame_wall is not None and self._state in ("RUNNING", "PREVIEW")
+                    else 0.0
+                )
             )
             return SessionStatus(
                 state=self._state,
@@ -177,6 +189,7 @@ class PipelineManager:
                 recovery_state=self._recovery_state,
                 recovery_pulses=self._recovery_pulses,
                 fps=self._fps,
+                loop_ms=self._loop_ms,
                 frame_index=self._frame_index,
                 frame_age_ms=frame_age_ms,
                 dropped_frames=self._dropped_frames,
@@ -191,17 +204,36 @@ class PipelineManager:
                 recording_dir=self._recording_dir,
             )
 
+    def _encode_latest_jpeg_unlocked(self, seq: int, overlay: np.ndarray | None) -> bytes | None:
+        """Lazily encode the latest overlay to JPEG outside the control loop."""
+        if overlay is None:
+            return None
+        jpeg = encode_jpeg(overlay)
+        with self._lock:
+            if self._frame_seq == seq and jpeg is not None:
+                self._latest_jpeg = jpeg
+                self._latest_jpeg_seq = seq
+        return jpeg
+
     def get_latest_jpeg(self) -> tuple[int, bytes | None]:
         """Return ``(sequence_number, jpeg_bytes)`` for the latest rendered frame."""
         with self._lock:
-            return (self._frame_seq, self._latest_jpeg)
+            seq = self._frame_seq
+            if self._latest_jpeg is not None and self._latest_jpeg_seq == seq:
+                return (seq, self._latest_jpeg)
+            overlay = self._latest_overlay
+        return (seq, self._encode_latest_jpeg_unlocked(seq, overlay))
 
     def wait_for_frame(self, last_seq: int, timeout: float = 0.5) -> tuple[int, bytes | None]:
         """Wait up to ``timeout`` seconds for a newer JPEG frame than ``last_seq``."""
         with self._frame_cond:
             if self._frame_seq == last_seq:
                 self._frame_cond.wait(timeout=timeout)
-            return (self._frame_seq, self._latest_jpeg)
+            seq = self._frame_seq
+            if self._latest_jpeg is not None and self._latest_jpeg_seq == seq:
+                return (seq, self._latest_jpeg)
+            overlay = self._latest_overlay
+        return (seq, self._encode_latest_jpeg_unlocked(seq, overlay))
 
     def start(self, config: SessionConfig) -> SessionStatus:
         """Stop any previous session and start a new background pipeline run."""
@@ -239,6 +271,8 @@ class PipelineManager:
             self._stop_reason = ""
             self._recording_dir = None
             self._fps = 0.0
+            self._loop_ms = 0.0
+            self._frame_age_ms = 0.0
             self._frame_index = 0
             self._last_frame_index = None
             self._last_frame_wall = None
@@ -645,6 +679,7 @@ class PipelineManager:
                 self._active_actuator = armable_actuator
                 self._active_recorder = recorder
                 self._active_simulator = simulator
+                self._active_base_renderer = base_renderer
 
             engine = RaceEngine(
                 source=source,
@@ -654,6 +689,7 @@ class PipelineManager:
                 renderer=renderer,
                 recorder=recorder,
                 live_frame_timeout_sec=0.75,
+                max_frame_age_ms=_LIVE_MAX_FRAME_AGE_MS if config.mode == "live" else None,
                 stop_condition=self._stop_event.is_set,
                 close_source=True,
                 close_actuator=True,
@@ -665,9 +701,8 @@ class PipelineManager:
                     if not self._stop_event.is_set():
                         if (
                             config.mode == "live"
-                            and isinstance(source, OpenCVVideoSource)
-                            and source.is_live
-                            and not source.stream_finished
+                            and bool(getattr(source, "is_live", False))
+                            and not bool(getattr(source, "stream_finished", True))
                         ):
                             self._stop_reason = "stale_timeout"
                         else:
@@ -723,6 +758,7 @@ class PipelineManager:
                 self._active_actuator = None
                 self._active_recorder = None
                 self._active_simulator = None
+                self._active_base_renderer = None
 
     def _is_preview_active(self) -> bool:
         with self._lock:
@@ -739,14 +775,21 @@ class PipelineManager:
         lane: LaneGeometry | None,
         command: ControlCommand,
     ) -> None:
-        """Publish the latest annotated JPEG frame and update live telemetry."""
-        jpeg = encode_jpeg(overlay)
+        """Publish the latest annotated overlay (lazy JPEG) and update live telemetry."""
         now = time.monotonic()
         with self._frame_cond:
             if self._last_frame_wall is not None:
                 dt = max(1e-6, now - self._last_frame_wall)
                 inst_fps = 1.0 / dt
                 self._fps = inst_fps if self._fps <= 0.0 else (0.8 * self._fps + 0.2 * inst_fps)
+                inst_loop_ms = dt * 1000.0
+                self._loop_ms = (
+                    inst_loop_ms
+                    if self._loop_ms <= 0.0
+                    else (0.8 * self._loop_ms + 0.2 * inst_loop_ms)
+                )
+            if frame.capture_monotonic_sec is not None:
+                self._frame_age_ms = max(0.0, (now - frame.capture_monotonic_sec) * 1000.0)
             if self._last_frame_index is not None and frame.frame_index > self._last_frame_index + 1:
                 self._dropped_frames += frame.frame_index - self._last_frame_index - 1
 
@@ -766,7 +809,15 @@ class PipelineManager:
                 self._off_track_frames = sim_state.off_track_frames
                 self._laps_completed = sim_state.laps_completed
 
-            if jpeg is not None:
-                self._latest_jpeg = jpeg
-                self._frame_seq += 1
-                self._frame_cond.notify_all()
+            set_metrics = getattr(self._active_base_renderer, "set_live_metrics", None)
+            if callable(set_metrics) and self._config.mode == "live":
+                set_metrics(
+                    loop_ms=self._loop_ms,
+                    age_ms=self._frame_age_ms,
+                    fps=self._fps,
+                )
+
+            self._latest_overlay = overlay
+            self._latest_jpeg = None
+            self._frame_seq += 1
+            self._frame_cond.notify_all()

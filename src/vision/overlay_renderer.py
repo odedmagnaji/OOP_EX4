@@ -61,6 +61,21 @@ class FPVOverlayRenderer(FrameRenderer):
         self._transformer = transformer
         self._centerline_color = centerline_color
         self._centerline_thickness = centerline_thickness
+        self._live_loop_ms: float | None = None
+        self._live_age_ms: float | None = None
+        self._live_fps: float | None = None
+
+    def set_live_metrics(
+        self,
+        *,
+        loop_ms: float | None = None,
+        age_ms: float | None = None,
+        fps: float | None = None,
+    ) -> None:
+        """Update optional live timing metrics rendered on the HUD."""
+        self._live_loop_ms = float(loop_ms) if loop_ms is not None else None
+        self._live_age_ms = float(age_ms) if age_ms is not None else None
+        self._live_fps = float(fps) if fps is not None else None
 
     def render(
         self,
@@ -96,7 +111,14 @@ class FPVOverlayRenderer(FrameRenderer):
                 lineType=cv2.LINE_AA,
             )
 
-        self._draw_hud(canvas, lane, command)
+        self._draw_hud(
+            canvas,
+            lane,
+            command,
+            loop_ms=self._live_loop_ms,
+            age_ms=self._live_age_ms,
+            fps=self._live_fps,
+        )
         return canvas
 
     @staticmethod
@@ -104,8 +126,12 @@ class FPVOverlayRenderer(FrameRenderer):
         canvas: np.ndarray,
         lane: LaneGeometry | None,
         command: ControlCommand,
+        *,
+        loop_ms: float | None = None,
+        age_ms: float | None = None,
+        fps: float | None = None,
     ) -> None:
-        """Draw a legible top-left telemetry HUD with Wheel and Speed percentages."""
+        """Draw a legible top-left telemetry HUD with Wheel, Speed, and optional timing."""
         wheel_text = f"Wheel: {command.wheel:.1f}%"
         speed_text = (
             f"Speed: REV {abs(command.speed):.1f}%"
@@ -117,8 +143,17 @@ class FPVOverlayRenderer(FrameRenderer):
             lines.append(
                 f"Conf: {lane.confidence:.2f}  Offset: {lane.lateral_offset:+.2f}"
             )
+        if fps is not None or loop_ms is not None or age_ms is not None:
+            parts: list[str] = []
+            if fps is not None:
+                parts.append(f"FPS:{fps:.1f}")
+            if loop_ms is not None:
+                parts.append(f"Loop:{loop_ms:.1f}ms")
+            if age_ms is not None:
+                parts.append(f"Age:{age_ms:.0f}ms")
+            lines.append(" ".join(parts))
 
-        box_w = min(canvas.shape[1] - 8, 250)
+        box_w = min(canvas.shape[1] - 8, 285 if len(lines) >= 4 else 250)
         box_h = min(canvas.shape[0] - 8, 16 + 22 * len(lines))
         if box_w > 20 and box_h > 20:
             roi = canvas[6 : 6 + box_h, 6 : 6 + box_w]

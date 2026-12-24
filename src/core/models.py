@@ -80,12 +80,15 @@ class FramePacket:
         frame_index: Zero-based sequential frame counter (``>= 0``).
         timestamp_sec: Capture or simulation timestamp in seconds (``>= 0.0``).
         source_id: Non-empty identifier of the producing frame source.
+        capture_monotonic_sec: Optional ``time.monotonic()`` capture timestamp for
+            live-frame latency/staleness measurement.
     """
 
     image: np.ndarray
     frame_index: int
     timestamp_sec: float
     source_id: str = "default"
+    capture_monotonic_sec: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.image, np.ndarray):
@@ -118,6 +121,17 @@ class FramePacket:
         )
         if not isinstance(self.source_id, str) or not self.source_id.strip():
             raise InvalidFrameError("source_id must be a non-empty string.")
+        if self.capture_monotonic_sec is not None:
+            object.__setattr__(
+                self,
+                "capture_monotonic_sec",
+                _ensure_finite_float(
+                    self.capture_monotonic_sec,
+                    "capture_monotonic_sec",
+                    InvalidFrameError,
+                    min_value=0.0,
+                ),
+            )
 
     @property
     def height(self) -> int:
@@ -160,6 +174,8 @@ class LaneGeometry:
     right_points: np.ndarray | None = None
     curvature_rad_inv: float = 0.0
     is_extrapolated: bool = False
+    turn_ahead_direction: float = 0.0
+    turn_ahead_strength: float = 0.0
 
     def __post_init__(self) -> None:
         center = _validate_point_array(
@@ -217,6 +233,28 @@ class LaneGeometry:
             "curvature_rad_inv",
             _ensure_finite_float(
                 self.curvature_rad_inv, "curvature_rad_inv", LaneDetectionError
+            ),
+        )
+        object.__setattr__(
+            self,
+            "turn_ahead_direction",
+            _ensure_finite_float(
+                self.turn_ahead_direction,
+                "turn_ahead_direction",
+                LaneDetectionError,
+                min_value=-1.0,
+                max_value=1.0,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "turn_ahead_strength",
+            _ensure_finite_float(
+                self.turn_ahead_strength,
+                "turn_ahead_strength",
+                LaneDetectionError,
+                min_value=0.0,
+                max_value=1.0,
             ),
         )
         if self.left_points is not None:

@@ -136,6 +136,7 @@ class SessionStatus:
     recovery_state: str = "TRACKING"
     recovery_pulses: int = 0
     fps: float = 0.0
+    loop_ms: float = 0.0
     frame_index: int = 0
     frame_age_ms: float = 0.0
     dropped_frames: int = 0
@@ -166,6 +167,7 @@ class SessionStatus:
             "recovery_state": self.recovery_state,
             "recovery_pulses": self.recovery_pulses,
             "fps": round(self.fps, 2),
+            "loop_ms": round(self.loop_ms, 2),
             "frame_index": self.frame_index,
             "frame_age_ms": round(self.frame_age_ms, 1),
             "dropped_frames": self.dropped_frames,

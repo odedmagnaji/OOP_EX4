@@ -1094,5 +1094,133 @@ class TestRaceEngineEndToEnd:
             assert (cv2.CAP_PROP_BUFFERSIZE, 1) in cap.set_calls
             opts = _os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS", "")
             assert "nobuffer" in opts and "low_delay" in opts
+            assert "rtsp_transport;udp" in opts
+        finally:
+            src.close()
+
+    def test_race_engine_stale_frame_guard_sends_stop_and_skips_control(self) -> None:
+        """Stale live frames older than max_frame_age_ms must trigger safe stop."""
+        import time as _time
+        from src.core.interfaces import DrivingController
+
+        stale_ts = max(0.0, _time.monotonic() - 0.300)
+        fresh_ts = _time.monotonic()
+
+        class _StampedSource(FrameSource):
+            def __init__(self) -> None:
+                img = np.full((16, 16, 3), 120, dtype=np.uint8)
+                self._frames = [
+                    FramePacket(
+                        image=img,
+                        frame_index=0,
+                        timestamp_sec=0.0,
+                        source_id="live",
+                        capture_monotonic_sec=stale_ts,
+                    ),
+                    FramePacket(
+                        image=img,
+                        frame_index=1,
+                        timestamp_sec=0.04,
+                        source_id="live",
+                        capture_monotonic_sec=fresh_ts,
+                    ),
+                ]
+                self._idx = 0
+
+            @property
+            def fps(self) -> float:
+                return 25.0
+
+            @property
+            def frame_size(self) -> tuple[int, int]:
+                return (16, 16)
+
+            def read_frame(self) -> FramePacket | None:
+                if self._idx >= len(self._frames):
+                    return None
+                pkt = self._frames[self._idx]
+                self._idx += 1
+                return pkt
+
+            def reset(self) -> None:
+                self._idx = 0
+
+            def close(self) -> None:
+                pass
+
+        class _StubDetector(LaneDetector):
+            def detect(self, frame: FramePacket) -> LaneGeometry:
+                return LaneGeometry(
+                    centerline_points=np.array([[10.0, 15.0], [10.0, 5.0]], dtype=np.float64),
+                    poly_coeffs=np.array([0.0, 0.0, 10.0], dtype=np.float64),
+                    lateral_offset=0.2,
+                    heading_error_rad=0.0,
+                    confidence=0.9,
+                )
+
+        class _StubController(DrivingController):
+            def compute_command(
+                self, lane: LaneGeometry, frame_index: int, timestamp_sec: float
+            ) -> ControlCommand:
+                return ControlCommand.clamped(
+                    wheel=75.0,
+                    speed=40.0,
+                    frame_index=frame_index,
+                    timestamp_sec=timestamp_sec,
+                )
+
+            def reset(self) -> None:
+                pass
+
+        class _StubActuator(VehicleActuator):
+            def __init__(self) -> None:
+                self.commands: list[ControlCommand] = []
+
+            def apply_command(self, command: ControlCommand) -> None:
+                self.commands.append(command)
+
+            def emergency_stop(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        actuator = _StubActuator()
+        engine = RaceEngine(
+            source=_StampedSource(),
+            detector=_StubDetector(),
+            controller=_StubController(),
+            actuator=actuator,
+            max_frame_age_ms=150.0,
+        )
+        result = engine.run(reset_source=False)
+        # Frame 0 was stale -> safe stop applied and detector/controller skipped; frame 1 processed.
+        assert result.metrics.total_frames == 1
+        assert actuator.commands[0].speed == pytest.approx(0.0)
+        assert actuator.commands[0].wheel == pytest.approx(50.0)
+        assert actuator.commands[1].speed == pytest.approx(40.0)
+        assert actuator.commands[1].wheel == pytest.approx(75.0)
+
+    def test_create_live_video_source_falls_back_to_opencv_when_ffmpeg_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """create_live_video_source must cleanly fall back to OpenCV with 640x360 resize."""
+        from src.io.video_source import create_live_video_source
+
+        frames = [np.full((720, 1280, 3), 180, dtype=np.uint8)]
+        cap = _FakeVideoCapture(25.0, frames)
+        monkeypatch.setattr("src.io.video_source._resolve_ffmpeg_executable", lambda: None)
+        monkeypatch.setattr("src.io.video_source.cv2.VideoCapture", lambda _src: cap)
+
+        src = create_live_video_source(
+            "rtsp://127.0.0.1/live/ch00_1",
+            target_size=(640, 360),
+            fallback_fps=25.0,
+            max_frame_age_sec=0.150,
+            prefer_ffmpeg_pipe=True,
+        )
+        try:
+            assert isinstance(src, OpenCVVideoSource)
+            assert src.frame_size == (640, 360)
         finally:
             src.close()
