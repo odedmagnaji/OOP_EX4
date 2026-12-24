@@ -631,3 +631,20 @@ class TestPurePursuitController:
         )
         cmd_conflict = live_pid.compute_command(offset_conflict, frame_index=2, timestamp_sec=0.08)
         assert cmd_conflict.wheel < 45.0
+
+        # 4. Hairpin entry: negative offset (-0.53) while BOTH heading (+0.26) and
+        # Turn-Ahead (+1.0, 0.8) agree RIGHT -> Turn-Ahead must NOT be suppressed -> snap RIGHT.
+        live_pid.reset()
+        hairpin_right = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [140.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=-0.53,
+            heading_error_rad=0.26,
+            confidence=0.61,
+            curvature_rad_inv=-0.001,
+            turn_ahead_direction=1.0,
+            turn_ahead_strength=0.80,
+        )
+        cmd_hairpin = live_pid.compute_command(hairpin_right, frame_index=3, timestamp_sec=0.12)
+        assert cmd_hairpin.wheel >= 90.0
+        assert cmd_hairpin.speed <= 20.0

@@ -315,8 +315,9 @@ class PIDLaneController(DrivingController):
                 raw_curvature,
             )
 
-        # Suppress Turn-Ahead when it conflicts with a strong detected curve heading
-        # or strong lateral offset (e.g., turn-exit floor or dark background furniture).
+        # Suppress Turn-Ahead when it conflicts with a strong detected curve heading,
+        # or with a strong lateral offset when heading does NOT agree with Turn-Ahead
+        # (e.g., dark background furniture on a straightaway, without blocking hairpin entry).
         ta_conflicts_lane = (
             (
                 abs(lane.heading_error_rad) >= 0.25
@@ -325,6 +326,7 @@ class PIDLaneController(DrivingController):
             or (
                 abs(lane.lateral_offset) >= 0.45
                 and lane.turn_ahead_direction * lane.lateral_offset < 0.0
+                and lane.turn_ahead_direction * lane.heading_error_rad <= 0.05
             )
         )
         effective_ta_dir = 0.0 if ta_conflicts_lane else lane.turn_ahead_direction
@@ -334,7 +336,7 @@ class PIDLaneController(DrivingController):
             self._fast_attack_turn_threshold is not None
             and (
                 effective_ta_strength >= self._fast_attack_turn_threshold
-                or abs(lane.heading_error_rad) >= 0.32
+                or abs(lane.heading_error_rad) >= 0.24
                 or abs(effective_curvature) >= 0.0020
             )
         )
