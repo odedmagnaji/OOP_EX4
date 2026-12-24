@@ -1270,3 +1270,29 @@ class TestRaceEngineEndToEnd:
             assert pkt.image.shape == (h, w, 3)
         finally:
             src.close()
+
+    def test_async_recorder_init_is_non_blocking_off_control_thread(
+        self, tmp_path: Path
+    ) -> None:
+        """async_write=True must defer codec probe & VideoWriter opening off __init__."""
+        import time as _time
+
+        t0 = _time.perf_counter()
+        rec = RaceSessionRecorder(
+            fps=25.0,
+            frame_size=(64, 48),
+            output_dir=tmp_path / "nonblocking_run",
+            async_write=True,
+        )
+        init_ms = (_time.perf_counter() - t0) * 1000.0
+        try:
+            assert init_ms < 100.0
+            img = np.full((48, 64, 3), 120, dtype=np.uint8)
+            pkt = FramePacket(image=img, frame_index=0, timestamp_sec=0.0, source_id="t")
+            cmd = ControlCommand.clamped(wheel=50.0, speed=20.0, frame_index=0, timestamp_sec=0.0)
+            rec.record_frame(pkt, img.copy(), cmd)
+        finally:
+            rec.finalize()
+        assert rec.recorded_frames == 1
+        assert rec.original_video_path.is_file()
+        assert rec.telemetry_csv_path.is_file()

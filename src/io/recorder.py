@@ -124,7 +124,8 @@ class RaceSessionRecorder(TelemetrySink):
         self._original_path: Path = self._run_dir / "original.mp4"
         self._overlay_path: Path = self._run_dir / "overlay.mp4"
         self._csv_path: Path = self._run_dir / "telemetry.csv"
-        self._fourcc: str = self._select_verified_fourcc(fourcc)
+        self._requested_fourcc: str = fourcc
+        self._fourcc: str = fourcc
 
         self._original_writer: cv2.VideoWriter | None = None
         self._overlay_writer: cv2.VideoWriter | None = None
@@ -132,31 +133,9 @@ class RaceSessionRecorder(TelemetrySink):
         self._csv_writer: csv.writer[str] | None = None
 
         try:
-            codec = cv2.VideoWriter_fourcc(*self._fourcc)
-            original_writer = cv2.VideoWriter(
-                str(self._original_path), codec, self._fps, self._frame_size
-            )
-            self._original_writer = original_writer
-            if not original_writer.isOpened():
-                raise MediaIOError(
-                    f"Failed to open VideoWriter for {self._original_path} with "
-                    f"codec {self._fourcc!r}."
-                )
-
-            overlay_writer = cv2.VideoWriter(
-                str(self._overlay_path), codec, self._fps, self._frame_size
-            )
-            self._overlay_writer = overlay_writer
-            if not overlay_writer.isOpened():
-                raise MediaIOError(
-                    f"Failed to open VideoWriter for {self._overlay_path} with "
-                    f"codec {self._fourcc!r}."
-                )
-
-            self._csv_file = self._csv_path.open("w", encoding="utf-8", newline="")
-            self._csv_writer = csv.writer(self._csv_file)
-            self._csv_writer.writerow(self.CSV_HEADERS)
             if self._async_write:
+                # Defer codec probing and VideoWriter creation to the background
+                # thread so enabling recording on Drive never stalls the control loop.
                 self._write_queue = queue.Queue(maxsize=self._max_queue_size)
                 self._writer_thread = threading.Thread(
                     target=self._writer_loop,
@@ -164,6 +143,8 @@ class RaceSessionRecorder(TelemetrySink):
                     daemon=True,
                 )
                 self._writer_thread.start()
+            else:
+                self._open_writers()
         except BaseException as exc:
             try:
                 self.finalize()
@@ -302,13 +283,6 @@ class RaceSessionRecorder(TelemetrySink):
                 f"does not match recorder frame_size {self._frame_size}."
             )
 
-        if (
-            self._original_writer is None
-            or self._overlay_writer is None
-            or self._csv_writer is None
-        ):
-            raise MediaIOError("Recording output handles are not open.")
-
         if self._async_write and self._write_queue is not None:
             with self._state_lock:
                 writer_error = self._writer_error
@@ -332,6 +306,13 @@ class RaceSessionRecorder(TelemetrySink):
             self._last_frame_index = original_frame.frame_index
             self._last_timestamp_sec = original_frame.timestamp_sec
             return
+
+        if (
+            self._original_writer is None
+            or self._overlay_writer is None
+            or self._csv_writer is None
+        ):
+            raise MediaIOError("Recording output handles are not open.")
 
         self._write_frame_sync(
             original_frame.image,
@@ -386,9 +367,45 @@ class RaceSessionRecorder(TelemetrySink):
         with self._state_lock:
             self._recorded_frames += 1
 
+    def _open_writers(self) -> None:
+        """Probe codec and open synchronized original/overlay VideoWriters and CSV."""
+        selected = self._select_verified_fourcc(self._requested_fourcc)
+        self._fourcc = selected
+        codec = cv2.VideoWriter_fourcc(*selected)
+        original_writer = cv2.VideoWriter(
+            str(self._original_path), codec, self._fps, self._frame_size
+        )
+        self._original_writer = original_writer
+        if not original_writer.isOpened():
+            raise MediaIOError(
+                f"Failed to open VideoWriter for {self._original_path} with "
+                f"codec {selected!r}."
+            )
+
+        overlay_writer = cv2.VideoWriter(
+            str(self._overlay_path), codec, self._fps, self._frame_size
+        )
+        self._overlay_writer = overlay_writer
+        if not overlay_writer.isOpened():
+            raise MediaIOError(
+                f"Failed to open VideoWriter for {self._overlay_path} with "
+                f"codec {selected!r}."
+            )
+
+        self._csv_file = self._csv_path.open("w", encoding="utf-8", newline="")
+        self._csv_writer = csv.writer(self._csv_file)
+        self._csv_writer.writerow(self.CSV_HEADERS)
+
     def _writer_loop(self) -> None:
-        """Drain queued frames and encode them off the control thread."""
+        """Open writers lazily on the worker thread, then drain queued frames."""
         assert self._write_queue is not None
+        try:
+            self._open_writers()
+        except BaseException as exc:
+            with self._state_lock:
+                if self._writer_error is None:
+                    self._writer_error = exc
+            return
         while True:
             item = self._write_queue.get()
             if item is None:
