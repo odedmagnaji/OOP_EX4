@@ -144,6 +144,55 @@ class ClassicalLaneDetector(LaneDetector):
         self._pending_center_count: int = 0
         self._confirmed_pair_width_px: float | None = None
         self._single_peak_is_center: bool = False
+        self._calibration_samples: list[float] = []
+        self._surface_calibrated: bool = False
+
+    @property
+    def is_surface_calibrated(self) -> bool:
+        """Return True once preview auto-lighting calibration has locked in."""
+        return self._surface_calibrated
+
+    @property
+    def dark_floor_gray_max(self) -> float | None:
+        """Current dark-floor surface threshold in V-channel units, or None."""
+        return self._dark_floor_gray_max
+
+    def calibrate_surface_from_frame(
+        self,
+        frame: FramePacket,
+        *,
+        sample_count: int = 8,
+        min_threshold: float = 85.0,
+        max_threshold: float = 115.0,
+    ) -> bool:
+        """Sample road-surface V brightness during Preview and adapt dark-floor threshold.
+
+        Returns True once ``sample_count`` samples have been collected and the
+        calibrated threshold has been applied.
+        """
+        if self._surface_calibrated or self._dark_floor_gray_max is None:
+            return self._surface_calibrated
+        if not isinstance(frame, FramePacket):
+            raise InvalidFrameError(
+                f"frame must be a FramePacket, got {type(frame).__name__}."
+            )
+        bev_v, valid = self._preprocessor.warp_surface_to_bev(frame)
+        raw_bin = self._preprocessor.preprocess(frame)
+        h, w = bev_v.shape
+        y0 = int(round(0.50 * h))
+        x0 = int(round(0.20 * w))
+        x1 = int(round(0.80 * w))
+        roi_mask = valid[y0:, x0:x1] & (raw_bin[y0:, x0:x1] == 0)
+        pixels = bev_v[y0:, x0:x1][roi_mask]
+        if pixels.size >= 40:
+            self._calibration_samples.append(float(np.percentile(pixels, 75)))
+        if len(self._calibration_samples) >= max(1, sample_count):
+            surface_v = float(np.median(self._calibration_samples))
+            self._dark_floor_gray_max = float(
+                np.clip(surface_v - 38.0, min_threshold, max_threshold)
+            )
+            self._surface_calibrated = True
+        return self._surface_calibrated
 
     def detect(self, frame: FramePacket) -> LaneGeometry:
         """Detect lane centerline geometry from ``frame`` in BEV coordinates.

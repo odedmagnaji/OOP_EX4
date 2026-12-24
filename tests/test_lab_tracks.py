@@ -1291,3 +1291,32 @@ class TestTurnAheadCue:
             binary_region=bin_b,
         )
         assert lb_b is not None and rb_b is None and abs(lb_b - 92) <= 3
+
+    def test_pink_surface_v_channel_detection_and_preview_auto_calibration(self) -> None:
+        """Pink mat (low Gray ~95, high HSV V ~140) must be detected and auto-calibrated."""
+        w, h = 640, 360
+        _, detector, _, _, _ = create_lab_pipeline(
+            (w, h), use_blackhat_dark_filter=True
+        )
+        # Synthetic pink mat frame: BGR=(115, 70, 140) -> Gray~96 (<105) but V=140 (>105).
+        img = np.full((h, w, 3), (115, 70, 140), dtype=np.uint8)
+        for frac in (0.18, 0.50, 0.82):
+            x_top = round((0.32 + frac * (0.68 - 0.32)) * w)
+            x_bot = round((0.10 + frac * (0.90 - 0.10)) * w)
+            cv2.line(img, (x_top, round(0.58 * h)), (x_bot, round(0.95 * h)), (18, 12, 20), 14)
+
+        pkt = FramePacket(image=img, frame_index=0, timestamp_sec=0.0, source_id="pink")
+        lane = detector.detect(pkt)
+        assert lane.confidence > 0.5
+        assert abs(lane.lateral_offset) < 0.25
+
+        # Auto-calibration over 8 Preview frames locks dark_floor_gray_max in [85, 115].
+        assert detector.is_surface_calibrated is False
+        for idx in range(8):
+            done = detector.calibrate_surface_from_frame(
+                FramePacket(image=img, frame_index=idx, timestamp_sec=idx * 0.04)
+            )
+        assert done is True
+        assert detector.is_surface_calibrated is True
+        assert detector.dark_floor_gray_max is not None
+        assert 85.0 <= detector.dark_floor_gray_max <= 115.0

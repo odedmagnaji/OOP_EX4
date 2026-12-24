@@ -365,16 +365,18 @@ class LaneImagePreprocessor:
         img = frame.image
         if self._camera_matrix is not None and self._dist_coeffs is not None:
             img = cv2.undistort(img, self._camera_matrix, self._dist_coeffs)
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        # Use HSV Value (max(B, G, R)) instead of BGR2GRAY so pink/red mats stay bright
+        # while neutral dark-grey off-board floors remain below the dark-floor threshold.
+        surface_v = np.max(img, axis=2)
         bev_gray = cv2.warpPerspective(
-            gray,
+            surface_v,
             self._transformer.matrix,
             self._transformer.bev_size,
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=0,
         )
-        shape_key = (int(gray.shape[0]), int(gray.shape[1]))
+        shape_key = (int(surface_v.shape[0]), int(surface_v.shape[1]))
         valid_mask = self._valid_bev_mask_cache.get(shape_key)
         if valid_mask is None:
             ones = np.full(shape_key, 255, dtype=np.uint8)

@@ -148,6 +148,7 @@ class PipelineManager:
         self._latest_jpeg: bytes | None = None
         self._latest_jpeg_seq: int = -1
         self._active_base_renderer: object | None = None
+        self._active_detector: object | None = None
 
         self._active_controller: LiveSwitchableController | None = None
         self._active_recovery: ReverseRecoveryController | None = None
@@ -680,6 +681,7 @@ class PipelineManager:
                 self._active_recorder = recorder
                 self._active_simulator = simulator
                 self._active_base_renderer = base_renderer
+                self._active_detector = detector
 
             engine = RaceEngine(
                 source=source,
@@ -759,6 +761,7 @@ class PipelineManager:
                 self._active_recorder = None
                 self._active_simulator = None
                 self._active_base_renderer = None
+                self._active_detector = None
 
     def _is_preview_active(self) -> bool:
         with self._lock:
@@ -809,12 +812,23 @@ class PipelineManager:
                 self._off_track_frames = sim_state.off_track_frames
                 self._laps_completed = sim_state.laps_completed
 
+            calibrated = False
+            if self._config.mode == "live" and self._active_detector is not None:
+                cal_fn = getattr(self._active_detector, "calibrate_surface_from_frame", None)
+                if self._state == "PREVIEW" and callable(cal_fn):
+                    calibrated = bool(cal_fn(frame))
+                else:
+                    calibrated = bool(
+                        getattr(self._active_detector, "is_surface_calibrated", False)
+                    )
+
             set_metrics = getattr(self._active_base_renderer, "set_live_metrics", None)
             if callable(set_metrics) and self._config.mode == "live":
                 set_metrics(
                     loop_ms=self._loop_ms,
                     age_ms=self._frame_age_ms,
                     fps=self._fps,
+                    calibrated=calibrated,
                 )
 
             self._latest_overlay = overlay

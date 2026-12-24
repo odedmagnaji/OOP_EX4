@@ -64,6 +64,7 @@ class FPVOverlayRenderer(FrameRenderer):
         self._live_loop_ms: float | None = None
         self._live_age_ms: float | None = None
         self._live_fps: float | None = None
+        self._live_calibrated: bool = False
 
     def set_live_metrics(
         self,
@@ -71,11 +72,13 @@ class FPVOverlayRenderer(FrameRenderer):
         loop_ms: float | None = None,
         age_ms: float | None = None,
         fps: float | None = None,
+        calibrated: bool = False,
     ) -> None:
-        """Update optional live timing metrics rendered on the HUD."""
+        """Update optional live timing and calibration metrics rendered on the HUD."""
         self._live_loop_ms = float(loop_ms) if loop_ms is not None else None
         self._live_age_ms = float(age_ms) if age_ms is not None else None
         self._live_fps = float(fps) if fps is not None else None
+        self._live_calibrated = bool(calibrated)
 
     def render(
         self,
@@ -118,6 +121,7 @@ class FPVOverlayRenderer(FrameRenderer):
             loop_ms=self._live_loop_ms,
             age_ms=self._live_age_ms,
             fps=self._live_fps,
+            calibrated=self._live_calibrated,
         )
         return canvas
 
@@ -130,6 +134,7 @@ class FPVOverlayRenderer(FrameRenderer):
         loop_ms: float | None = None,
         age_ms: float | None = None,
         fps: float | None = None,
+        calibrated: bool = False,
     ) -> None:
         """Draw a legible top-left telemetry HUD with Wheel, Speed, and optional timing."""
         wheel_text = f"Wheel: {command.wheel:.1f}%"
@@ -143,7 +148,7 @@ class FPVOverlayRenderer(FrameRenderer):
             lines.append(
                 f"Conf: {lane.confidence:.2f}  Offset: {lane.lateral_offset:+.2f}"
             )
-        if fps is not None or loop_ms is not None or age_ms is not None:
+        if fps is not None or loop_ms is not None or age_ms is not None or calibrated:
             parts: list[str] = []
             if fps is not None:
                 parts.append(f"FPS:{fps:.1f}")
@@ -151,9 +156,11 @@ class FPVOverlayRenderer(FrameRenderer):
                 parts.append(f"Loop:{loop_ms:.1f}ms")
             if age_ms is not None:
                 parts.append(f"Age:{age_ms:.0f}ms")
+            if calibrated:
+                parts.append("Calibrated")
             lines.append(" ".join(parts))
 
-        box_w = min(canvas.shape[1] - 8, 285 if len(lines) >= 4 else 250)
+        box_w = min(canvas.shape[1] - 8, 360 if calibrated else (285 if len(lines) >= 4 else 250))
         box_h = min(canvas.shape[0] - 8, 16 + 22 * len(lines))
         if box_w > 20 and box_h > 20:
             roi = canvas[6 : 6 + box_h, 6 : 6 + box_w]
