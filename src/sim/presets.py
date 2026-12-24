@@ -146,7 +146,8 @@ def create_lab_pipeline(
         min_component_area=18,
         edge_crop_ratio=edge_crop_ratio,
     )
-    lane_w_px = cfg.bev_lane_width_px
+    lane_w_px = 136.0 if is_live else cfg.bev_lane_width_px
+    half_lane_w_px = (lane_w_px * 0.5) if is_live else (lane_w_px * 0.85)
     default_lookahead = LabControlProfile().lookahead_ratio
     live_lookahead_ratio = (
         min(cfg.lookahead_ratio, 0.63)
@@ -158,31 +159,37 @@ def create_lab_pipeline(
         LaneMath(
             degree=2,
             lookahead_ratio=live_lookahead_ratio,
-            half_lane_width_px=lane_w_px * 0.85,
+            half_lane_width_px=half_lane_w_px,
         ),
-        window_margin_px=max(8, int(round(lane_w_px * 0.2))),
+        window_margin_px=(
+            15 if is_live else max(8, int(round(lane_w_px * 0.2)))
+        ),
         min_lane_pixels=18,
         lane_width_px=lane_w_px,
-        min_lane_separation_px=max(16, int(round(lane_w_px * 0.45))),
+        min_lane_separation_px=max(16, int(round(cfg.bev_lane_width_px * 0.45))),
         use_border_fusion=True,
         # Live ROI expansion is paired with continuity gating for nearby track overlaps.
         far_field_crop_ratio=0.45 if is_live else cfg.far_field_crop_ratio,
-        continuity_max_jump_px=20.0 if is_live else None,
+        continuity_max_jump_px=18.0 if is_live else None,
+        whole_road_mode=is_live,
+        dark_floor_gray_max=105.0 if is_live else None,
     )
     controller = PIDLaneController(
-        kp=cfg.kp,
-        ki=cfg.ki,
-        kd=cfg.kd,
-        heading_weight=2.2 if is_live else 1.6,
+        kp=26.0 if is_live else cfg.kp,
+        ki=0.05 if is_live else cfg.ki,
+        kd=3.5 if is_live else cfg.kd,
+        heading_weight=0.9 if is_live else 1.6,
         min_speed=cfg.min_speed,
         max_speed=cfg.max_speed,
         error_speed_gain=0.85 if is_live else 0.55,
         curvature_speed_gain=340.0 if is_live else 12.0,
         steering_speed_gain=0.55 if is_live else 0.0,
-        k_curvature=7000.0 if is_live else 0.0,
+        k_curvature=2500.0 if is_live else 0.0,
         curvature_deadband=0.0014 if is_live else 0.0,
         heading_full_confidence=0.50 if is_live else 0.0,
         conflict_heading_scale=0.35 if is_live else 1.0,
+        steering_smoothing_alpha=0.40 if is_live else 1.0,
+        max_wheel_delta_per_frame=10.0 if is_live else None,
     )
     renderer = FPVOverlayRenderer(transformer)
     tech_hw = TechFPVSimProfile()

@@ -56,6 +56,8 @@ class PIDLaneController(DrivingController):
         heading_full_confidence: float = 0.0,
         conflict_heading_scale: float = 1.0,
         conflict_offset_threshold: float = 0.25,
+        steering_smoothing_alpha: float = 1.0,
+        max_wheel_delta_per_frame: float | None = None,
         default_dt_sec: float = 1.0 / 30.0,
         min_dt_sec: float = 1e-4,
     ) -> None:
@@ -144,6 +146,29 @@ class PIDLaneController(DrivingController):
             )
         self._conflict_offset_threshold: float = conflict_thresh
 
+        steer_alpha = _validate_non_negative(
+            steering_smoothing_alpha, "steering_smoothing_alpha"
+        )
+        if steer_alpha == 0.0 or steer_alpha > 1.0:
+            raise ConfigurationError(
+                "steering_smoothing_alpha must be in (0.0, 1.0], "
+                f"got {steering_smoothing_alpha}."
+            )
+        self._steering_smoothing_alpha: float = steer_alpha
+
+        if max_wheel_delta_per_frame is not None:
+            max_delta = _validate_non_negative(
+                max_wheel_delta_per_frame, "max_wheel_delta_per_frame"
+            )
+            if max_delta <= 0.0:
+                raise ConfigurationError(
+                    "max_wheel_delta_per_frame must be > 0 when provided, "
+                    f"got {max_wheel_delta_per_frame}."
+                )
+            self._max_wheel_delta_per_frame: float | None = max_delta
+        else:
+            self._max_wheel_delta_per_frame = None
+
         def_dt = _validate_non_negative(default_dt_sec, "default_dt_sec")
         min_dt = _validate_non_negative(min_dt_sec, "min_dt_sec")
         if def_dt <= 0.0 or min_dt <= 0.0:
@@ -155,13 +180,15 @@ class PIDLaneController(DrivingController):
         self._prev_error: float | None = None
         self._filtered_derivative: float = 0.0
         self._prev_timestamp_sec: float | None = None
+        self._prev_wheel: float | None = None
 
     def reset(self) -> None:
-        """Reset PID integral, derivative filter, and timestamp memory."""
+        """Reset PID integral, derivative filter, steering smoother, and timestamp memory."""
         self._integral = 0.0
         self._prev_error = None
         self._filtered_derivative = 0.0
         self._prev_timestamp_sec = None
+        self._prev_wheel = None
 
     def compute_command(
         self,
@@ -197,9 +224,10 @@ class PIDLaneController(DrivingController):
             self._prev_timestamp_sec = ts
 
         if lane.confidence < self._min_confidence:
-            # Freeze the integral and reset derivative on an unreliable lane.
+            # Freeze the integral and reset derivative/smoother on an unreliable lane.
             self._prev_error = None
             self._filtered_derivative = 0.0
+            self._prev_wheel = None
             if lane.confidence <= 0.0:
                 return ControlCommand.stop(frame_index=frame_index, timestamp_sec=ts)
             safety_speed = min(self._low_confidence_speed, self._min_speed)
@@ -285,10 +313,24 @@ class PIDLaneController(DrivingController):
             + (self._kd * derivative_scale) * self._filtered_derivative
             + curvature_feedforward
         )
-        wheel = 50.0 + steering_delta
+        wheel = float(np.clip(50.0 + steering_delta, 0.0, 100.0))
+        if self._prev_wheel is not None:
+            if self._steering_smoothing_alpha < 1.0:
+                wheel = (
+                    self._steering_smoothing_alpha * wheel
+                    + (1.0 - self._steering_smoothing_alpha) * self._prev_wheel
+                )
+            if self._max_wheel_delta_per_frame is not None:
+                delta = wheel - self._prev_wheel
+                if abs(delta) > self._max_wheel_delta_per_frame:
+                    wheel = self._prev_wheel + math.copysign(
+                        self._max_wheel_delta_per_frame, delta
+                    )
+        wheel = float(np.clip(wheel, 0.0, 100.0))
+        self._prev_wheel = wheel
 
         # Adaptive forward speed: full max_speed on straightaway, smooth slowdown on curves.
-        steering_effort = min(1.0, abs(steering_delta) / 50.0)
+        steering_effort = min(1.0, abs(wheel - 50.0) / 50.0)
         effective_error = (
             max(abs(error), abs(lane.lateral_offset))
             if self._steering_speed_gain > 0.0

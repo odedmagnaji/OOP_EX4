@@ -452,6 +452,14 @@ class TestPurePursuitController:
         with pytest.raises(ConfigurationError):
             PIDLaneController(conflict_offset_threshold=1.5)
         with pytest.raises(ConfigurationError):
+            PIDLaneController(steering_smoothing_alpha=0.0)
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(steering_smoothing_alpha=1.5)
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(max_wheel_delta_per_frame=0.0)
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(max_wheel_delta_per_frame=-5.0)
+        with pytest.raises(ConfigurationError):
             PurePursuitController(lookahead_ratio=1.5)
 
         pid = PIDLaneController()
@@ -459,3 +467,34 @@ class TestPurePursuitController:
             pid.compute_command("not_a_lane", 0, 0.0)  # type: ignore[arg-type]
         with pytest.raises(InvalidControlCommandError):
             pid.compute_command(_make_lane(), -1, 0.0)
+
+    def test_steering_smoothing_and_slew_rate_limiter_damp_oscillation(self) -> None:
+        raw_ctrl = PIDLaneController(kp=45.0, ki=0.0, kd=0.0)
+        smooth_ctrl = PIDLaneController(
+            kp=45.0,
+            ki=0.0,
+            kd=0.0,
+            steering_smoothing_alpha=0.40,
+            max_wheel_delta_per_frame=8.0,
+        )
+        raw_wheels: list[float] = []
+        smooth_wheels: list[float] = []
+        for idx in range(12):
+            offset = 0.6 if idx % 2 == 0 else -0.6
+            lane = _make_lane(lateral_offset=offset, confidence=0.9)
+            raw_wheels.append(
+                raw_ctrl.compute_command(lane, frame_index=idx, timestamp_sec=idx * 0.033).wheel
+            )
+            smooth_wheels.append(
+                smooth_ctrl.compute_command(lane, frame_index=idx, timestamp_sec=idx * 0.033).wheel
+            )
+
+        assert float(np.std(smooth_wheels)) < float(np.std(raw_wheels)) * 0.5
+        assert np.all(np.abs(np.diff(smooth_wheels)) <= 8.0 + 1e-6)
+
+        # Lost lane clears smoother so recovery starts cleanly without lag.
+        lost = smooth_ctrl.compute_command(
+            _make_lane(confidence=0.0), frame_index=12, timestamp_sec=12 * 0.033
+        )
+        assert lost.wheel == pytest.approx(50.0)
+        assert lost.speed == pytest.approx(0.0)
