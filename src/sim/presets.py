@@ -193,8 +193,8 @@ def create_lab_pipeline(
         turn_ahead_gain=65.0 if is_live else 0.0,
         turn_ahead_speed_gain=1.35 if is_live else 0.0,
         fast_attack_turn_threshold=0.35 if is_live else None,
-        corner_heading_boost=2.5 if is_live else 1.0,
-        turn_coast_max_frames=7 if is_live else 0,
+        corner_heading_boost=2.35 if is_live else 1.0,
+        turn_coast_max_frames=13 if is_live else 0,
         turn_coast_speed=cfg.min_speed,
     )
     renderer = FPVOverlayRenderer(transformer)

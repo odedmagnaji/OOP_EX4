@@ -648,3 +648,86 @@ class TestPurePursuitController:
         cmd_hairpin = live_pid.compute_command(hairpin_right, frame_index=3, timestamp_sec=0.12)
         assert cmd_hairpin.wheel >= 90.0
         assert cmd_hairpin.speed <= 20.0
+
+    def test_turn_coast_stops_immediately_when_off_mat_and_preserves_inner_boundary_offset(
+        self,
+    ) -> None:
+        """Extended turn_coast must halt immediately if surface_on_mat=False; corner keeps boundary offset."""
+        from src.sim.presets import create_lab_pipeline
+
+        _, _, live_pid, _, _ = create_lab_pipeline(
+            (640, 360), use_blackhat_dark_filter=True
+        )
+        # 1. Inner-boundary preservation: during a left curve without turn-ahead,
+        # a large opposing lateral_offset (+0.50 = close to inner left border) must
+        # back off steering more than when centered (0.0).
+        centered_turn = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [95.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=0.0,
+            heading_error_rad=-0.45,
+            confidence=0.80,
+        )
+        inner_edge_turn = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [95.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=0.50,
+            heading_error_rad=-0.45,
+            confidence=0.80,
+        )
+        live_pid.reset()
+        cmd_center = live_pid.compute_command(centered_turn, frame_index=0, timestamp_sec=0.0)
+        live_pid.reset()
+        cmd_inner = live_pid.compute_command(inner_edge_turn, frame_index=0, timestamp_sec=0.0)
+        assert cmd_inner.wheel > cmd_center.wheel + 8.0
+
+        # 2. Mat-gated extended turn_coast: coast holds on-mat for 13 frames,
+        # but stops immediately on the very first off-mat lost frame.
+        live_pid.reset()
+        sharp_right = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [160.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=0.2,
+            heading_error_rad=0.6,
+            confidence=0.75,
+            turn_ahead_direction=1.0,
+            turn_ahead_strength=0.9,
+            surface_on_mat=True,
+        )
+        cmd_turn = live_pid.compute_command(sharp_right, frame_index=0, timestamp_sec=0.0)
+        assert cmd_turn.wheel >= 90.0
+
+        lost_on_mat = LaneGeometry(
+            centerline_points=np.empty((0, 2), dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=0.0,
+            heading_error_rad=0.0,
+            confidence=0.0,
+            surface_on_mat=True,
+        )
+        # On-mat lost frames coast up to 13 frames at 15% speed.
+        for idx in range(1, 14):
+            c = live_pid.compute_command(lost_on_mat, frame_index=idx, timestamp_sec=idx * 0.04)
+            assert c.wheel == pytest.approx(cmd_turn.wheel)
+            assert c.speed == pytest.approx(15.0)
+        stopped_after_budget = live_pid.compute_command(
+            lost_on_mat, frame_index=14, timestamp_sec=14 * 0.04
+        )
+        assert stopped_after_budget.speed == pytest.approx(0.0)
+
+        # Off-mat lost frame stops immediately (0 coast frames).
+        live_pid.reset()
+        live_pid.compute_command(sharp_right, frame_index=0, timestamp_sec=0.0)
+        lost_off_mat = LaneGeometry(
+            centerline_points=np.empty((0, 2), dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=0.0,
+            heading_error_rad=0.0,
+            confidence=0.0,
+            surface_on_mat=False,
+        )
+        stopped_off_mat = live_pid.compute_command(
+            lost_off_mat, frame_index=1, timestamp_sec=0.04
+        )
+        assert stopped_off_mat.wheel == pytest.approx(50.0)
+        assert stopped_off_mat.speed == pytest.approx(0.0)

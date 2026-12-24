@@ -284,6 +284,7 @@ class PIDLaneController(DrivingController):
                 self._turn_coast_max_frames > 0
                 and self._last_sharp_turn_wheel is not None
                 and self._turn_coast_frames_remaining > 0
+                and lane.surface_on_mat
             ):
                 self._turn_coast_frames_remaining -= 1
                 coast_speed = min(self._turn_coast_speed, self._min_speed)
@@ -326,16 +327,21 @@ class PIDLaneController(DrivingController):
             or (
                 abs(lane.lateral_offset) >= 0.45
                 and lane.turn_ahead_direction * lane.lateral_offset < 0.0
-                and lane.turn_ahead_direction * lane.heading_error_rad <= 0.05
+                and lane.turn_ahead_direction * lane.heading_error_rad <= 0.20
             )
         )
         effective_ta_dir = 0.0 if ta_conflicts_lane else lane.turn_ahead_direction
         effective_ta_strength = 0.0 if ta_conflicts_lane else lane.turn_ahead_strength
 
+        directional_ta_active = (
+            self._fast_attack_turn_threshold is not None
+            and effective_ta_strength >= self._fast_attack_turn_threshold
+            and abs(effective_ta_dir) >= 0.15
+        )
         sharp_turn_active = (
             self._fast_attack_turn_threshold is not None
             and (
-                effective_ta_strength >= self._fast_attack_turn_threshold
+                directional_ta_active
                 or abs(lane.heading_error_rad) >= 0.24
                 or abs(effective_curvature) >= 0.0020
             )
@@ -371,23 +377,28 @@ class PIDLaneController(DrivingController):
         ):
             heading_scale *= self._conflict_heading_scale
 
-        # During a confirmed sharp turn, prevent an opposing bottom lateral_offset
-        # from cancelling out the turn-in heading/curvature command.
+        # During a confirmed sharp turn, preserve lateral-offset authority when the
+        # car is already drifting toward the inner border so it does not cut across
+        # the boundary line; attenuate mildly only on confirmed turn-ahead entry or
+        # small centering offsets.
         turn_dir = (
             math.copysign(1.0, effective_ta_dir)
-            if effective_ta_strength >= (self._fast_attack_turn_threshold or 2.0)
-            and abs(effective_ta_dir) > 1e-6
+            if directional_ta_active
             else (
                 math.copysign(1.0, lane.heading_error_rad)
                 if abs(lane.heading_error_rad) > 1e-6
                 else 0.0
             )
         )
-        lateral_scale = (
-            0.25
-            if (sharp_turn_active and turn_dir != 0.0 and lane.lateral_offset * turn_dir < 0.0)
-            else 1.0
-        )
+        if sharp_turn_active and turn_dir != 0.0 and lane.lateral_offset * turn_dir < 0.0:
+            if directional_ta_active:
+                lateral_scale = 0.50
+            elif abs(lane.lateral_offset) >= 0.30:
+                lateral_scale = 1.0
+            else:
+                lateral_scale = 0.65
+        else:
+            lateral_scale = 1.0
 
         error = (
             (self._lateral_weight * lateral_scale) * lane.lateral_offset
@@ -467,7 +478,7 @@ class PIDLaneController(DrivingController):
             self._error_speed_gain * effective_error
             + self._curvature_speed_gain * abs(effective_curvature)
             + self._steering_speed_gain * steering_effort
-            + self._turn_ahead_speed_gain * effective_ta_strength
+            + self._turn_ahead_speed_gain * lane.turn_ahead_strength
         )
         speed_span = self._max_speed - self._min_speed
         adaptive_speed = self._max_speed - min(1.0, penalty) * speed_span

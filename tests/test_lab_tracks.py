@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from src.control import PIDLaneController
-from src.core import ConfigurationError, FramePacket, RaceMetrics
+from src.core import ConfigurationError, FramePacket, LaneGeometry, RaceMetrics
 from src.geom import LaneMath, PerspectiveTransformer
 from src.sim import (
     AutonomousSimRunner,
@@ -1339,3 +1339,153 @@ class TestTurnAheadCue:
         dashed[10:22, 118:123] = 255
         dashed[36:50, 118:123] = 255
         assert detector._is_peak_dashed(dashed, 120) is True
+
+    def test_dashed_line_compass_prevents_border_flip_and_white_island_false_pair(
+        self,
+    ) -> None:
+        """Dashed segments determine road interior even across bright inner-loop margins."""
+        _, detector, _, _, _ = create_lab_pipeline(
+            (640, 360), use_blackhat_dark_filter=True
+        )
+        bev_h, bev_w = 240, 240
+        hist_h = 60
+        valid = np.ones((hist_h, bev_w), dtype=bool)
+        surf_bright = np.full((hist_h, bev_w), 210, dtype=np.uint8)
+
+        # Case 1: Single solid left border at x=100, bright white mat on BOTH sides,
+        # stale expected_center_x=60 (to the left!), AND dashed centerline at x=168 (right).
+        # Dashed compass must override expected_center_x and classify x=100 as LEFT border.
+        solid_bev = np.zeros((bev_h, bev_w), dtype=np.uint8)
+        solid_bev[108:, 98:103] = 255
+        dashed_bev = np.zeros((bev_h, bev_w), dtype=np.uint8)
+        dashed_bev[125:150, 165:172] = 255
+        dashed_bev[170:195, 165:172] = 255
+        hist_bin = solid_bev[bev_h - hist_h :, :]
+        hist = np.sum(hist_bin > 0, axis=0)
+        lb, rb = detector._find_border_peaks(
+            hist,
+            bev_w // 2,
+            expected_center_x=60.0,
+            surface_gray=surf_bright,
+            surface_valid=valid,
+            binary_region=hist_bin,
+            solid_bev=solid_bev,
+            active_raw_bev=np.maximum(solid_bev, dashed_bev),
+            dashed_bev=dashed_bev,
+        )
+        assert lb is not None and rb is None and abs(lb - 100) <= 3
+
+        # Case 2: Adjacent return-track border at x=10 + our left border at x=140
+        # spanning an empty white island (130px wide), while dashes lie OUTSIDE x=140
+        # at x=205. Must reject the false white-island pair (10, 140) and pick (140, None).
+        solid_pair = np.zeros((bev_h, bev_w), dtype=np.uint8)
+        solid_pair[108:, 8:13] = 255
+        solid_pair[108:, 138:143] = 255
+        dashed_outside = np.zeros((bev_h, bev_w), dtype=np.uint8)
+        dashed_outside[120:145, 202:209] = 255
+        dashed_outside[165:190, 202:209] = 255
+        hist_bin_2 = solid_pair[bev_h - hist_h :, :]
+        hist_2 = np.sum(hist_bin_2 > 0, axis=0)
+        lb2, rb2 = detector._find_border_peaks(
+            hist_2,
+            bev_w // 2,
+            expected_center_x=80.0,
+            surface_gray=surf_bright,
+            surface_valid=valid,
+            binary_region=hist_bin_2,
+            solid_bev=solid_pair,
+            active_raw_bev=np.maximum(solid_pair, dashed_outside),
+            dashed_bev=dashed_outside,
+        )
+        assert lb2 is not None and rb2 is None and abs(lb2 - 140) <= 3
+
+    def test_pink_lab_calibration_detects_bright_floor_turn_ahead_and_off_mat_flag(
+        self,
+    ) -> None:
+        """Preview Lab calibration detects bright neutral floor beyond pink mat & triggers slowdown."""
+        w, h = 640, 360
+        _, detector, live_pid, _, _ = create_lab_pipeline(
+            (w, h), use_blackhat_dark_filter=True
+        )
+        pink_bgr = (120, 75, 165)  # Pink mat (high Lab a)
+        bright_tile_bgr = (175, 175, 175)  # Brighter than pink in V, but neutral grey in Lab!
+
+        # 1. Calibrate on 8 Preview frames of the pink mat.
+        cal_img = np.full((h, w, 3), pink_bgr, dtype=np.uint8)
+        for idx in range(8):
+            done = detector.calibrate_surface_from_frame(
+                FramePacket(image=cal_img, frame_index=idx, timestamp_sec=idx * 0.04)
+            )
+        assert done is True
+        assert detector.calibrated_surface_lab is not None
+        assert detector.calibrated_surface_lab[1] > 145.0
+
+        # 2. Construct BEV with pink mat in lower/right and BRIGHT neutral floor in top-center & top-left.
+        bev_h, bev_w = 240, 240
+        bev_bgr = np.full((bev_h, bev_w, 3), pink_bgr, dtype=np.uint8)
+        bev_bgr[:90, :180] = bright_tile_bgr  # bright floor across top-center & top-left
+        bev_bgr[35:135, :110] = bright_tile_bgr  # left closed, right stays pink!
+        bev_gray = np.max(bev_bgr, axis=2)
+        bev_lab = cv2.cvtColor(bev_bgr, cv2.COLOR_BGR2Lab)
+        valid = np.ones((bev_h, bev_w), dtype=bool)
+        empty_bin = np.zeros((bev_h, bev_w), dtype=np.uint8)
+
+        off_mat, on_mat_now = detector._compute_off_mat_mask(
+            bev_gray, valid, empty_bin, bev_lab
+        )
+        assert on_mat_now is True
+        ta_dir, ta_str = detector._compute_turn_ahead_cue(
+            bev_gray, valid, empty_bin, off_mat_mask=off_mat
+        )
+        assert ta_dir > 0.4
+        assert ta_str >= 0.6
+
+        # Controller must slow down immediately on this early turn-ahead cue.
+        lane_preview = LaneGeometry(
+            centerline_points=np.array([[120.0, 239.0], [120.0, 120.0]], dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+            lateral_offset=0.0,
+            heading_error_rad=0.0,
+            confidence=0.75,
+            turn_ahead_direction=ta_dir,
+            turn_ahead_strength=ta_str,
+            surface_on_mat=True,
+        )
+        cmd = live_pid.compute_command(lane_preview, frame_index=0, timestamp_sec=0.0)
+        assert cmd.speed <= 20.0
+
+        # 3. When entire near-field is bright neutral floor, surface_on_mat becomes False.
+        floor_bev = np.full((bev_h, bev_w, 3), bright_tile_bgr, dtype=np.uint8)
+        _, on_mat_floor = detector._compute_off_mat_mask(
+            np.max(floor_bev, axis=2),
+            valid,
+            empty_bin,
+            cv2.cvtColor(floor_bev, cv2.COLOR_BGR2Lab),
+        )
+        assert on_mat_floor is False
+
+    def test_bidirectional_thin_line_filter_keeps_horizontal_curve_and_rejects_large_blob(
+        self,
+    ) -> None:
+        """Live blackhat filter preserves thin horizontal curve arcs while suppressing large 2D dark blobs."""
+        w, h = 640, 360
+        quad = np.array(
+            [[0.0, 0.0], [w - 1.0, 0.0], [w - 1.0, h - 1.0], [0.0, h - 1.0]],
+            dtype=np.float32,
+        )
+        transformer = PerspectiveTransformer(quad, quad, (w, h))
+        prep = LaneImagePreprocessor(
+            transformer,
+            track_mode="dark_on_light",
+            use_blackhat_dark_filter=True,
+            edge_crop_ratio=0.0,
+        )
+        img = np.full((h, w, 3), (140, 100, 180), dtype=np.uint8)
+        # Thin horizontal curve line (260px wide, 12px thick) -> MUST BE KEPT!
+        cv2.line(img, (220, 260), (480, 260), (20, 15, 22), thickness=12)
+        # Large 2D dark blob (140x140px) -> MUST BE SUPPRESSED!
+        img[20:160, 20:160] = (35, 30, 30)
+
+        mask = prep.preprocess(FramePacket(image=img, frame_index=0, timestamp_sec=0.0))
+        assert int(np.count_nonzero(mask[250:272, 230:470])) > 1200
+        assert int(np.count_nonzero(mask[20:160, 20:160])) == 0

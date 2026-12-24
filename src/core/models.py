@@ -176,6 +176,7 @@ class LaneGeometry:
     is_extrapolated: bool = False
     turn_ahead_direction: float = 0.0
     turn_ahead_strength: float = 0.0
+    surface_on_mat: bool = True
 
     def __post_init__(self) -> None:
         center = _validate_point_array(
@@ -275,6 +276,8 @@ class LaneGeometry:
             )
         if not isinstance(self.is_extrapolated, bool):
             raise LaneDetectionError("is_extrapolated must be a bool.")
+        if not isinstance(self.surface_on_mat, bool):
+            raise LaneDetectionError("surface_on_mat must be a bool.")
 
 
 @dataclass(frozen=True, slots=True)

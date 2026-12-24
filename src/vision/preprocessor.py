@@ -176,6 +176,9 @@ class LaneImagePreprocessor:
         self._blackhat_kernel = cv2.getStructuringElement(
             cv2.MORPH_RECT, (47, 5)
         )
+        self._blackhat_kernel_v = cv2.getStructuringElement(
+            cv2.MORPH_RECT, (5, 47)
+        )
         self._valid_bev_mask_cache: dict[tuple[int, int], np.ndarray] = {}
 
     @property
@@ -258,9 +261,13 @@ class LaneImagePreprocessor:
 
         low_sat = s_channel <= self._dark_s_max
         if self._use_blackhat_dark_filter:
-            dark_line_contrast = cv2.morphologyEx(
+            dark_line_h = cv2.morphologyEx(
                 gray, cv2.MORPH_BLACKHAT, self._blackhat_kernel
             )
+            dark_line_v = cv2.morphologyEx(
+                gray, cv2.MORPH_BLACKHAT, self._blackhat_kernel_v
+            )
+            dark_line_contrast = np.maximum(dark_line_h, dark_line_v)
             dark_pixel_support = (s_channel <= self._dark_s_max) | (v_channel <= 85)
             dark_marking = (
                 (dark_line_contrast >= self._local_contrast_min)
@@ -300,26 +307,50 @@ class LaneImagePreprocessor:
 
     @staticmethod
     def _suppress_wide_dark_runs(mask: np.ndarray) -> np.ndarray:
-        """Remove horizontal dark runs wider than a thin marking (45 pixels)."""
+        """Remove broad dark blobs (wide AND tall > 45px) while preserving thin lines.
+
+        Thin vertical borders (narrow horizontally) and thin horizontal/curved
+        markings (narrow vertically) are both preserved; only large 2D dark
+        regions such as off-board floors or furniture are suppressed.
+        """
         foreground = mask > 0
         height, width = foreground.shape
         x_coords = np.broadcast_to(
             np.arange(width, dtype=np.int32), (height, width)
         )
-        starts = foreground & ~np.pad(
+        h_starts = foreground & ~np.pad(
             foreground[:, :-1], ((0, 0), (1, 0)), constant_values=False
         )
-        ends = foreground & ~np.pad(
+        h_ends = foreground & ~np.pad(
             foreground[:, 1:], ((0, 0), (0, 1)), constant_values=False
         )
         start_x = np.maximum.accumulate(
-            np.where(starts, x_coords, -1), axis=1
+            np.where(h_starts, x_coords, -1), axis=1
         )
         end_x = np.minimum.accumulate(
-            np.where(ends, x_coords, width)[:, ::-1], axis=1
+            np.where(h_ends, x_coords, width)[:, ::-1], axis=1
         )[:, ::-1]
-        run_width = end_x - start_x + 1
-        return np.where(foreground & (run_width <= 45), np.uint8(255), np.uint8(0))
+        horiz_run = end_x - start_x + 1
+
+        y_coords = np.broadcast_to(
+            np.arange(height, dtype=np.int32)[:, None], (height, width)
+        )
+        v_starts = foreground & ~np.pad(
+            foreground[:-1, :], ((1, 0), (0, 0)), constant_values=False
+        )
+        v_ends = foreground & ~np.pad(
+            foreground[1:, :], ((0, 1), (0, 0)), constant_values=False
+        )
+        start_y = np.maximum.accumulate(
+            np.where(v_starts, y_coords, -1), axis=0
+        )
+        end_y = np.minimum.accumulate(
+            np.where(v_ends, y_coords, height)[::-1, :], axis=0
+        )[::-1, :]
+        vert_run = end_y - start_y + 1
+
+        is_thin_line = (horiz_run <= 45) | (vert_run <= 45)
+        return np.where(foreground & is_thin_line, np.uint8(255), np.uint8(0))
 
     def preprocess(self, frame: FramePacket) -> np.ndarray:
         """Optionally undistort, warp to BEV, and return the binary lane-marking mask."""
@@ -391,3 +422,39 @@ class LaneImagePreprocessor:
             valid_mask = warped_ones > 0
             self._valid_bev_mask_cache[shape_key] = valid_mask
         return (bev_gray, valid_mask)
+
+    def warp_lab_to_bev(self, frame: FramePacket) -> tuple[np.ndarray, np.ndarray]:
+        """Warp the frame to BEV and convert to CIE Lab along with a valid-FOV mask.
+
+        Returns:
+            Tuple ``(bev_lab, valid_mask)`` where ``bev_lab`` has shape
+            ``(H_bev, W_bev, 3)`` ``uint8`` in OpenCV CIE Lab space and
+            ``valid_mask`` marks in-FOV pixels.
+
+        Raises:
+            InvalidFrameError: If ``frame`` is not a ``FramePacket``.
+        """
+        if not isinstance(frame, FramePacket):
+            raise InvalidFrameError(
+                f"frame must be a FramePacket, got {type(frame).__name__}."
+            )
+        img = frame.image
+        if self._camera_matrix is not None and self._dist_coeffs is not None:
+            img = cv2.undistort(img, self._camera_matrix, self._dist_coeffs)
+        bev_bgr = self._transformer.warp_to_bev(img, border_value=(0, 0, 0))
+        bev_lab = cv2.cvtColor(bev_bgr, cv2.COLOR_BGR2Lab)
+        shape_key = (int(img.shape[0]), int(img.shape[1]))
+        valid_mask = self._valid_bev_mask_cache.get(shape_key)
+        if valid_mask is None:
+            ones = np.full(shape_key, 255, dtype=np.uint8)
+            warped_ones = cv2.warpPerspective(
+                ones,
+                self._transformer.matrix,
+                self._transformer.bev_size,
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            valid_mask = warped_ones > 0
+            self._valid_bev_mask_cache[shape_key] = valid_mask
+        return (bev_lab, valid_mask)
