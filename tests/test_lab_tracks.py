@@ -1114,3 +1114,39 @@ class TestLabTrackPresetsAndTechFPVProfile:
             assert metrics.laps_completed == 1
             assert len(metrics.lap_times_sec) == 1
             assert lap_time_bounds[0] <= metrics.lap_times_sec[0] <= lap_time_bounds[1]
+
+
+class TestTurnAheadCue:
+    """Verify early 90-degree turn-ahead detection in the upper BEV band."""
+
+    def test_turn_ahead_detects_left_and_right_openings_and_stays_quiet_on_straight(
+        self,
+    ) -> None:
+        _, detector, _, _, _ = create_lab_pipeline(
+            (640, 360), use_blackhat_dark_filter=True
+        )
+        bev_h, bev_w = 240, 240
+        valid = np.ones((bev_h, bev_w), dtype=bool)
+        empty_bin = np.zeros((bev_h, bev_w), dtype=np.uint8)
+
+        # 1. Straight bright road -> no turn-ahead cue.
+        straight_gray = np.full((bev_h, bev_w), 210, dtype=np.uint8)
+        d_str, s_str = detector._compute_turn_ahead_cue(straight_gray, valid, empty_bin)
+        assert d_str == pytest.approx(0.0)
+        assert s_str == pytest.approx(0.0)
+
+        # 2. Forward center blocked by dark floor, left side white, right side dark -> LEFT.
+        left_gray = np.full((bev_h, bev_w), 210, dtype=np.uint8)
+        left_gray[:84, 70:] = 60  # dark floor across top-center and right
+        left_gray[36:132, 130:] = 60  # right side closed, left side stays bright white
+        d_left, s_left = detector._compute_turn_ahead_cue(left_gray, valid, empty_bin)
+        assert d_left < -0.5
+        assert s_left >= 0.5
+
+        # 3. Mirror: forward center blocked, right side white, left side dark -> RIGHT.
+        right_gray = np.full((bev_h, bev_w), 210, dtype=np.uint8)
+        right_gray[:84, :170] = 60
+        right_gray[36:132, :110] = 60
+        d_right, s_right = detector._compute_turn_ahead_cue(right_gray, valid, empty_bin)
+        assert d_right > 0.5
+        assert s_right >= 0.5

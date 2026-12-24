@@ -158,7 +158,8 @@ class ClassicalLaneDetector(LaneDetector):
                 f"frame must be a FramePacket, got {type(frame).__name__}."
             )
 
-        binary_bev = self._preprocessor.preprocess(frame)
+        raw_binary_bev = self._preprocessor.preprocess(frame)
+        binary_bev = raw_binary_bev.copy()
         bev_h, bev_w = binary_bev.shape
         if self._use_border_fusion:
             crop_rows = int(round(bev_h * self._far_field_crop_ratio))
@@ -183,6 +184,8 @@ class ClassicalLaneDetector(LaneDetector):
             histogram_region = binary_bev
             histogram = np.sum(binary_bev > 0, axis=0)
 
+        turn_ahead_direction = 0.0
+        turn_ahead_strength = 0.0
         if self._use_border_fusion:
             expected_center_x = None
             if self._previous_geometry is not None:
@@ -192,12 +195,14 @@ class ClassicalLaneDetector(LaneDetector):
                         0.91 * float(bev_h - 1),
                     )
                 )
+            bev_gray_full: np.ndarray | None = None
+            valid_mask_full: np.ndarray | None = None
             surface_gray: np.ndarray | None = None
             surface_valid: np.ndarray | None = None
             if self._preprocessor.track_mode == "dark_on_light":
-                bev_gray, valid_mask = self._preprocessor.warp_surface_to_bev(frame)
-                surface_gray = bev_gray[hist_start_y:, :]
-                surface_valid = valid_mask[hist_start_y:, :]
+                bev_gray_full, valid_mask_full = self._preprocessor.warp_surface_to_bev(frame)
+                surface_gray = bev_gray_full[hist_start_y:, :]
+                surface_valid = valid_mask_full[hist_start_y:, :]
             self._confirmed_pair_width_px = None
             left_base, right_base = self._find_border_peaks(
                 histogram,
@@ -222,6 +227,19 @@ class ClassicalLaneDetector(LaneDetector):
                 )
             ):
                 return self._empty_detection(bev_w)
+            if (
+                self._whole_road_mode
+                and self._dark_floor_gray_max is not None
+                and bev_gray_full is not None
+                and valid_mask_full is not None
+            ):
+                turn_ahead_direction, turn_ahead_strength = (
+                    self._compute_turn_ahead_cue(
+                        bev_gray_full,
+                        valid_mask_full,
+                        raw_binary_bev,
+                    )
+                )
         else:
             left_peak_val = int(np.max(histogram[:midpoint])) if midpoint > 0 else 0
             right_peak_val = int(np.max(histogram[midpoint:])) if midpoint < bev_w else 0
@@ -298,9 +316,101 @@ class ClassicalLaneDetector(LaneDetector):
                 right_points=right_pts if right_pts.shape[0] > 0 else None,
                 is_extrapolated=is_extrapolated,
             )
-            return self._apply_centerline_continuity(geometry, bev_w, bev_h)
+            geometry = self._apply_centerline_continuity(geometry, bev_w, bev_h)
+            if turn_ahead_strength > 0.0:
+                geometry = replace(
+                    geometry,
+                    turn_ahead_direction=turn_ahead_direction,
+                    turn_ahead_strength=turn_ahead_strength,
+                )
+            return geometry
         except LaneDetectionError:
             return self._empty_detection(bev_w)
+
+    def _compute_turn_ahead_cue(
+        self,
+        bev_gray: np.ndarray,
+        valid_mask: np.ndarray,
+        raw_binary_bev: np.ndarray,
+    ) -> tuple[float, float]:
+        """Detect an upcoming sharp turn in the upper BEV band before vertical breakdown.
+
+        Checks whether the forward center road surface is closing into a dark
+        outer border / off-board floor drop-off and compares white-track openness
+        on the left vs. right side of the upper-mid BEV band.
+
+        Returns:
+            ``(turn_ahead_direction, turn_ahead_strength)`` where direction is in
+            ``[-1.0, 1.0]`` (negative = left, positive = right) and strength is
+            in ``[0.0, 1.0]``.
+        """
+        bev_h, bev_w = bev_gray.shape
+        if bev_h < 20 or bev_w < 20 or self._dark_floor_gray_max is None:
+            return (0.0, 0.0)
+
+        lower_y = int(round(0.45 * bev_h))
+        lower_valid = valid_mask[lower_y:, :] & (raw_binary_bev[lower_y:, :] == 0)
+        lower_pixels = bev_gray[lower_y:, :][lower_valid]
+        if lower_pixels.size < 20:
+            return (0.0, 0.0)
+
+        track_bright = float(np.percentile(lower_pixels, 80))
+        dark_thresh = max(self._dark_floor_gray_max, track_bright - 32.0)
+        white_thresh = max(self._dark_floor_gray_max + 10.0, track_bright - 25.0)
+
+        # Forward center blockage in the top 35% of the BEV.
+        top_end = max(1, int(round(0.35 * bev_h)))
+        c_x0 = int(round(0.35 * bev_w))
+        c_x1 = max(c_x0 + 1, int(round(0.65 * bev_w)))
+        ctr_valid = valid_mask[:top_end, c_x0:c_x1]
+        ctr_count = int(np.count_nonzero(ctr_valid))
+        if ctr_count < 20:
+            return (0.0, 0.0)
+
+        ctr_gray = bev_gray[:top_end, c_x0:c_x1]
+        ctr_dark_frac = float(np.count_nonzero(ctr_gray[ctr_valid] < dark_thresh)) / float(
+            ctr_count
+        )
+        if ctr_dark_frac < 0.35:
+            return (0.0, 0.0)
+
+        # Measure horizontal/diagonal tape barrier in the upper-mid band.
+        h_y0 = int(round(0.08 * bev_h))
+        h_y1 = max(h_y0 + 1, int(round(0.50 * bev_h)))
+        h_x0 = int(round(0.28 * bev_w))
+        h_x1 = max(h_x0 + 1, int(round(0.72 * bev_w)))
+        h_band = raw_binary_bev[h_y0:h_y1, h_x0:h_x1] > 0
+        max_row_cov = float(np.max(np.mean(h_band, axis=1))) if h_band.size else 0.0
+
+        raw_strength = (ctr_dark_frac - 0.32) / (0.65 - 0.32)
+        if max_row_cov >= 0.18:
+            raw_strength += 0.15
+        strength = float(np.clip(raw_strength, 0.0, 1.0))
+
+        # Compare left vs. right white-track openness in the upper-mid band.
+        w_y0 = int(round(0.15 * bev_h))
+        w_y1 = max(w_y0 + 1, int(round(0.55 * bev_h)))
+        l_x0 = int(round(0.04 * bev_w))
+        l_x1 = max(l_x0 + 1, int(round(0.48 * bev_w)))
+        r_x0 = int(round(0.52 * bev_w))
+        r_x1 = max(r_x0 + 1, int(round(0.96 * bev_w)))
+
+        l_mask = valid_mask[w_y0:w_y1, l_x0:l_x1] & (raw_binary_bev[w_y0:w_y1, l_x0:l_x1] == 0)
+        r_mask = valid_mask[w_y0:w_y1, r_x0:r_x1] & (raw_binary_bev[w_y0:w_y1, r_x0:r_x1] == 0)
+        l_area = max(1, (w_y1 - w_y0) * (l_x1 - l_x0))
+        r_area = max(1, (w_y1 - w_y0) * (r_x1 - r_x0))
+        l_white = float(
+            np.count_nonzero(bev_gray[w_y0:w_y1, l_x0:l_x1][l_mask] >= white_thresh)
+        ) / float(l_area)
+        r_white = float(
+            np.count_nonzero(bev_gray[w_y0:w_y1, r_x0:r_x1][r_mask] >= white_thresh)
+        ) / float(r_area)
+
+        asymmetry = r_white - l_white
+        if abs(asymmetry) < 0.08:
+            return (0.0, 0.0)
+        direction = float(np.clip(asymmetry / 0.35, -1.0, 1.0))
+        return (direction, strength)
 
     @staticmethod
     def _remove_short_components(binary_bev: np.ndarray) -> np.ndarray:
