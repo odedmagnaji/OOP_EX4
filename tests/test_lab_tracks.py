@@ -1150,3 +1150,59 @@ class TestTurnAheadCue:
         d_right, s_right = detector._compute_turn_ahead_cue(right_gray, valid, empty_bin)
         assert d_right > 0.5
         assert s_right >= 0.5
+
+    def test_outer_border_adjacent_to_dark_floor_is_retained_and_single_dashed_center_has_zero_shift(
+        self,
+    ) -> None:
+        _, detector, _, _, _ = create_lab_pipeline(
+            (640, 360), use_blackhat_dark_filter=True
+        )
+        bev_h, bev_w = 240, 240
+        hist_h = 60
+        valid = np.ones((hist_h, bev_w), dtype=bool)
+        binary = np.zeros((hist_h, bev_w), dtype=np.uint8)
+
+        # Case 1: Real outer right border at x=190 (bright white left, dark floor right)
+        # must NOT be discarded by the dark-floor filter.
+        binary[:, 188:193] = 255
+        surf_outer = np.full((hist_h, bev_w), 210, dtype=np.uint8)
+        surf_outer[:, 193:] = 60  # dark floor outside right border
+        hist = np.sum(binary > 0, axis=0)
+        detector._single_peak_is_center = False
+        lb, rb = detector._find_border_peaks(
+            hist,
+            bev_w // 2,
+            surface_gray=surf_outer,
+            surface_valid=valid,
+            binary_region=binary,
+        )
+        assert lb is None and rb is not None and abs(rb - 190) <= 3
+        assert detector._single_peak_is_center is False
+
+        # Case 2: Dark floor on BOTH sides of peak -> rejected as off-board artifact.
+        surf_both_dark = np.full((hist_h, bev_w), 60, dtype=np.uint8)
+        lb_d, rb_d = detector._find_border_peaks(
+            hist,
+            bev_w // 2,
+            surface_gray=surf_both_dark,
+            surface_valid=valid,
+            binary_region=binary,
+        )
+        assert lb_d is None and rb_d is None
+
+        # Case 3: Single peak at x=120 with bright white road on BOTH sides ->
+        # identified as dashed centerline (0px shift, not shifted by 68px).
+        bin_center = np.zeros((hist_h, bev_w), dtype=np.uint8)
+        bin_center[:, 118:123] = 255
+        surf_bright = np.full((hist_h, bev_w), 210, dtype=np.uint8)
+        hist_c = np.sum(bin_center > 0, axis=0)
+        detector._single_peak_is_center = False
+        lb_c, rb_c = detector._find_border_peaks(
+            hist_c,
+            bev_w // 2,
+            surface_gray=surf_bright,
+            surface_valid=valid,
+            binary_region=bin_center,
+        )
+        assert lb_c is not None and rb_c is None and abs(lb_c - 120) <= 3
+        assert detector._single_peak_is_center is True

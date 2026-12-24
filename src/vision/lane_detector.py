@@ -143,6 +143,7 @@ class ClassicalLaneDetector(LaneDetector):
         self._pending_center_x: float | None = None
         self._pending_center_count: int = 0
         self._confirmed_pair_width_px: float | None = None
+        self._single_peak_is_center: bool = False
 
     def detect(self, frame: FramePacket) -> LaneGeometry:
         """Detect lane centerline geometry from ``frame`` in BEV coordinates.
@@ -186,6 +187,7 @@ class ClassicalLaneDetector(LaneDetector):
 
         turn_ahead_direction = 0.0
         turn_ahead_strength = 0.0
+        self._single_peak_is_center = False
         if self._use_border_fusion:
             expected_center_x = None
             if self._previous_geometry is not None:
@@ -262,13 +264,26 @@ class ClassicalLaneDetector(LaneDetector):
                 else:
                     right_base = None
 
+        effective_margin = self._window_margin_px
+        if left_base is not None and right_base is not None:
+            pair_span = right_base - left_base
+            if pair_span > 0:
+                effective_margin = min(
+                    self._window_margin_px,
+                    max(12, pair_span // 4 - 2),
+                )
+
         left_pts = (
-            self._sliding_window_points(nonzero_x, nonzero_y, left_base, bev_h)
+            self._sliding_window_points(
+                nonzero_x, nonzero_y, left_base, bev_h, margin_px=effective_margin
+            )
             if left_base is not None
             else np.empty((0, 2), dtype=np.float64)
         )
         right_pts = (
-            self._sliding_window_points(nonzero_x, nonzero_y, right_base, bev_h)
+            self._sliding_window_points(
+                nonzero_x, nonzero_y, right_base, bev_h, margin_px=effective_margin
+            )
             if right_base is not None
             else np.empty((0, 2), dtype=np.float64)
         )
@@ -293,12 +308,20 @@ class ClassicalLaneDetector(LaneDetector):
 
         ys = np.linspace(y_max, y_min, self._lane_math.num_samples, dtype=np.float64)
         try:
-            center_pts, is_extrapolated = LaneMath.merge_lane_lines(
-                left_coeffs,
-                right_coeffs,
-                ys,
-                lane_width_px=self._lane_width_px,
-            )
+            if self._single_peak_is_center and left_coeffs is not None and right_coeffs is None:
+                center_pts, is_extrapolated = LaneMath.merge_lane_lines(
+                    left_coeffs,
+                    left_coeffs,
+                    ys,
+                    lane_width_px=self._lane_width_px,
+                )
+            else:
+                center_pts, is_extrapolated = LaneMath.merge_lane_lines(
+                    left_coeffs,
+                    right_coeffs,
+                    ys,
+                    lane_width_px=self._lane_width_px,
+                )
             confidence = self._compute_confidence(
                 left_pts,
                 right_pts,
@@ -531,7 +554,9 @@ class ClassicalLaneDetector(LaneDetector):
                 )
                 left_is_floor = left_adj is not None and left_adj >= 0.60
                 right_is_floor = right_adj is not None and right_adj >= 0.60
-                if not (left_is_floor or right_is_floor):
+                # Keep real outer borders (bright white road on one side, dark floor on the outside);
+                # only discard peaks surrounded by dark off-board floor on both sides.
+                if not (left_is_floor and right_is_floor):
                     filtered_peaks.append(peak)
             peaks = filtered_peaks
             if not peaks:
@@ -738,6 +763,18 @@ class ClassicalLaneDetector(LaneDetector):
                 return (None, single)
             if left_off_board and not right_off_board:
                 return (single, None)
+            # In whole-road mode, a single peak with bright white road on BOTH sides
+            # (neither side is off-board dark floor) is the central dashed line,
+            # not an outer border: keep it at 0px offset instead of shifting by half-road.
+            if (
+                self._whole_road_mode
+                and left_interior_dark is not None
+                and right_interior_dark is not None
+                and left_interior_dark < 0.25
+                and right_interior_dark < 0.25
+            ):
+                self._single_peak_is_center = True
+                return (single, None)
 
         if expected_center_x is not None:
             as_left_center = float(single) + 0.5 * self._lane_width_px
@@ -764,7 +801,10 @@ class ClassicalLaneDetector(LaneDetector):
             return False
         bev_w = surface_gray.shape[1]
         lane_w = int(round(self._lane_width_px))
-        if left_base is not None and right_base is not None:
+        if self._single_peak_is_center and left_base is not None and right_base is None:
+            half_w = lane_w // 2
+            cand_left, cand_right = left_base - half_w, left_base + half_w
+        elif left_base is not None and right_base is not None:
             cand_left, cand_right = left_base, right_base
         elif left_base is not None:
             cand_left, cand_right = left_base, left_base + lane_w
@@ -911,17 +951,21 @@ class ClassicalLaneDetector(LaneDetector):
         nonzero_y: np.ndarray,
         base_x: int,
         image_height: int,
+        *,
+        margin_px: int | None = None,
     ) -> np.ndarray:
         """Collect ``(N, 2)`` ``(x, y)`` lane points using vertical sliding windows."""
         window_height = max(1, image_height // self._num_windows)
+        effective_margin = self._window_margin_px if margin_px is None else margin_px
         current_x = base_x
         selected_indices: list[np.ndarray] = []
+        empty_streak = 0
 
         for window_idx in range(self._num_windows):
             win_y_high = image_height - window_idx * window_height
             win_y_low = max(0, win_y_high - window_height)
-            win_x_low = current_x - self._window_margin_px
-            win_x_high = current_x + self._window_margin_px
+            win_x_low = current_x - effective_margin
+            win_x_high = current_x + effective_margin
 
             in_window = (
                 (nonzero_y >= win_y_low)
@@ -932,8 +976,14 @@ class ClassicalLaneDetector(LaneDetector):
             good_inds = np.flatnonzero(in_window)
             if good_inds.size > 0:
                 selected_indices.append(good_inds)
+                empty_streak = 0
                 if good_inds.size >= self._min_pixels_recenter:
                     current_x = int(np.mean(nonzero_x[good_inds]))
+            elif self._whole_road_mode:
+                if selected_indices:
+                    empty_streak += 1
+                    if empty_streak >= 2:
+                        break
             elif self._use_border_fusion:
                 break
 
