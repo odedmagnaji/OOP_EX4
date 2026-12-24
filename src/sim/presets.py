@@ -118,6 +118,7 @@ def create_lab_pipeline(
     enables temporal centerline continuity to reject adjacent-track hypotheses.
     """
     cfg = profile if profile is not None else LabControlProfile()
+    is_live = use_blackhat_dark_filter and frame_size[1] >= 600
     source_roi = (
         np.array(
             [
@@ -128,7 +129,7 @@ def create_lab_pipeline(
             ],
             dtype=np.float32,
         )
-        if use_blackhat_dark_filter and frame_size[1] >= 600
+        if is_live
         else None
     )
     transformer = PerspectiveTransformer.from_normalized(
@@ -159,14 +160,8 @@ def create_lab_pipeline(
         min_lane_separation_px=max(16, int(round(lane_w_px * 0.45))),
         use_border_fusion=True,
         # Live ROI expansion is paired with continuity gating for nearby track overlaps.
-        far_field_crop_ratio=(
-            0.60
-            if use_blackhat_dark_filter and frame_size[1] >= 600
-            else cfg.far_field_crop_ratio
-        ),
-        continuity_max_jump_px=(
-            20.0 if use_blackhat_dark_filter and frame_size[1] >= 600 else None
-        ),
+        far_field_crop_ratio=0.60 if is_live else cfg.far_field_crop_ratio,
+        continuity_max_jump_px=20.0 if is_live else None,
     )
     controller = PIDLaneController(
         kp=cfg.kp,
@@ -175,8 +170,11 @@ def create_lab_pipeline(
         heading_weight=1.6,
         min_speed=cfg.min_speed,
         max_speed=cfg.max_speed,
-        error_speed_gain=0.55,
+        error_speed_gain=0.85 if is_live else 0.55,
         curvature_speed_gain=12.0,
+        steering_speed_gain=0.55 if is_live else 0.0,
+        heading_full_confidence=0.65 if is_live else 0.0,
+        conflict_heading_scale=0.35 if is_live else 1.0,
     )
     renderer = FPVOverlayRenderer(transformer)
     tech_hw = TechFPVSimProfile()

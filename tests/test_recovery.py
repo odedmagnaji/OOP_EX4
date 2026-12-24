@@ -48,12 +48,12 @@ class _StubController(DrivingController):
         self.reset_count += 1
 
 
-def _valid_lane(confidence: float = 0.8) -> LaneGeometry:
+def _valid_lane(confidence: float = 0.8, lateral_offset: float = 0.0) -> LaneGeometry:
     pts = np.array([[120.0, 220.0], [120.0, 180.0]], dtype=np.float64)
     return LaneGeometry(
         centerline_points=pts,
         poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
-        lateral_offset=0.0,
+        lateral_offset=lateral_offset,
         heading_error_rad=0.0,
         confidence=confidence,
     )
@@ -75,8 +75,15 @@ class TestReverseRecoveryConfig:
         assert cfg.lost_confidence == 0.0
         assert cfg.reacquire_confidence == 0.25
         assert cfg.lost_debounce_frames == 2
-        assert 0.45 <= cfg.pulse_duration_sec <= 0.65
-        assert cfg.max_consecutive_pulses == 3
+        assert cfg.pulse_duration_sec == pytest.approx(0.70)
+        assert cfg.min_pulse_duration_sec == pytest.approx(0.25)
+        assert cfg.pulse_exit_confidence == pytest.approx(0.40)
+        assert cfg.pulse_exit_max_offset == pytest.approx(0.85)
+        assert cfg.reacquire_confirm_frames == 2
+        assert cfg.straight_wheel_band == pytest.approx(6.0)
+        assert cfg.direction_window_frames == 12
+        assert cfg.direction_min_confidence == pytest.approx(0.45)
+        assert cfg.max_consecutive_pulses == 4
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -86,12 +93,19 @@ class TestReverseRecoveryConfig:
             {"lost_debounce_frames": 0},
             {"pulse_duration_sec": 0.0},
             {"pulse_duration_sec": 5.0},
+            {"min_pulse_duration_sec": -0.1},
+            {"pulse_duration_sec": 0.5, "min_pulse_duration_sec": 0.6},
+            {"pulse_exit_confidence": 0.0},
+            {"pulse_exit_max_offset": 0.0},
+            {"pulse_exit_max_offset": 1.2},
+            {"reacquire_confirm_frames": 0},
             {"reverse_speed": 0.0},
             {"reverse_speed": 101.0},
             {"centered_reverse_speed": -5.0},
             {"reverse_steering_offset": 55.0},
             {"straight_wheel_band": 0.0},
             {"direction_window_frames": 0},
+            {"direction_min_confidence": 0.0},
             {"max_consecutive_pulses": 0},
             {"stable_frames_to_reset": 0},
             {"lost_debounce_frames": True},
@@ -144,13 +158,82 @@ class TestReverseRecoveryController:
         assert ctrl.state is RecoveryState.RECOVERING
         assert ctrl.pulses_used == 1
 
-        # Re-acquire immediately exits pulse and resets inner controller
-        resets_before = inner.reset_count
+        # Low-confidence / pre-min-duration blip must NOT abort the pulse
         cmd7 = ctrl.compute_command(_valid_lane(0.30), 7, 0.35)
-        assert not cmd7.is_reverse
-        assert cmd7.speed == 40.0
+        assert cmd7.is_reverse
+        assert ctrl.state is RecoveryState.RECOVERING
+
+        # After min_pulse_duration_sec, 2 consecutive clean frames exit and reset inner
+        resets_before = inner.reset_count
+        cmd8 = ctrl.compute_command(_valid_lane(0.55, lateral_offset=0.1), 8, 0.56)
+        assert cmd8.is_reverse
+        assert ctrl.state is RecoveryState.RECOVERING
+        cmd9 = ctrl.compute_command(_valid_lane(0.55, lateral_offset=0.1), 9, 0.60)
+        assert not cmd9.is_reverse
+        assert cmd9.speed == 40.0
         assert ctrl.state is RecoveryState.TRACKING
         assert inner.reset_count == resets_before + 1
+
+    def test_poison_exit_frames_do_not_ruin_turn_direction_memory(self) -> None:
+        inner = _StubController(wheel=20.0, speed=40.0)
+        ctrl = ReverseRecoveryController(inner)
+
+        # Confident left turn for 8 frames
+        for idx in range(8):
+            ctrl.compute_command(_valid_lane(0.65), idx, idx * 0.05)
+
+        # Two noisy hard-right exit blips (one low-conf, one moderate-conf)
+        inner.wheel = 82.0
+        ctrl.compute_command(_valid_lane(0.37), 8, 0.40)
+        ctrl.compute_command(_valid_lane(0.51), 9, 0.45)
+
+        # Lane lost -> must still reverse with right steering (wheel=100, speed=-55)
+        ctrl.compute_command(_lost_lane(), 10, 0.50)
+        cmd = ctrl.compute_command(_lost_lane(), 11, 0.55)
+        assert cmd.is_reverse
+        assert cmd.wheel == pytest.approx(100.0)
+        assert cmd.speed == pytest.approx(-55.0)
+
+    def test_premature_pulse_abort_blocked_by_min_duration_quality_and_confirm(self) -> None:
+        inner = _StubController(wheel=15.0, speed=40.0)
+        cfg = ReverseRecoveryConfig(
+            lost_debounce_frames=1,
+            pulse_duration_sec=0.70,
+            min_pulse_duration_sec=0.25,
+            pulse_exit_confidence=0.40,
+            pulse_exit_max_offset=0.85,
+            reacquire_confirm_frames=2,
+        )
+        ctrl = ReverseRecoveryController(inner, cfg)
+
+        ctrl.compute_command(_valid_lane(0.8), 0, 0.0)
+        # Start pulse at t=0.05
+        cmd1 = ctrl.compute_command(_lost_lane(), 1, 0.05)
+        assert cmd1.is_reverse
+        assert ctrl.state is RecoveryState.RECOVERING
+
+        # Even high-confidence clean frames before min_pulse_duration_sec cannot abort
+        for idx, t in ((2, 0.10), (3, 0.20)):
+            cmd = ctrl.compute_command(_valid_lane(0.8, lateral_offset=0.0), idx, t)
+            assert cmd.is_reverse
+            assert ctrl.state is RecoveryState.RECOVERING
+
+        # After min_pulse_duration_sec, low confidence or huge offset cannot abort
+        cmd4 = ctrl.compute_command(_valid_lane(0.35, lateral_offset=-0.5), 4, 0.32)
+        cmd5 = ctrl.compute_command(_valid_lane(0.60, lateral_offset=0.95), 5, 0.36)
+        assert cmd4.is_reverse and cmd5.is_reverse
+
+        # A single clean frame followed by a lost frame resets confirmation
+        cmd6 = ctrl.compute_command(_valid_lane(0.60, lateral_offset=0.2), 6, 0.40)
+        cmd7 = ctrl.compute_command(_lost_lane(), 7, 0.45)
+        assert cmd6.is_reverse and cmd7.is_reverse
+
+        # Two consecutive clean frames exit the pulse
+        cmd8 = ctrl.compute_command(_valid_lane(0.55, lateral_offset=0.2), 8, 0.50)
+        assert cmd8.is_reverse
+        cmd9 = ctrl.compute_command(_valid_lane(0.55, lateral_offset=0.2), 9, 0.55)
+        assert not cmd9.is_reverse
+        assert ctrl.state is RecoveryState.TRACKING
 
     def test_left_turn_loss_triggers_right_steer_reverse(self) -> None:
         inner = _StubController(wheel=15.0, speed=40.0)

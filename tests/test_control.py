@@ -203,6 +203,57 @@ class TestPIDLaneController:
         assert low_confidence.wheel == pytest.approx(50.0)
         assert recovered.wheel == pytest.approx(50.46)
 
+    def test_low_confidence_conflicting_heading_does_not_kick_wrong_way(self) -> None:
+        ctrl = PIDLaneController(
+            kp=50.0,
+            ki=0.15,
+            kd=2.0,
+            heading_weight=1.6,
+            min_speed=15.0,
+            max_speed=55.0,
+            heading_full_confidence=0.65,
+            conflict_heading_scale=0.35,
+        )
+        # Edge blip: negative lateral offset with huge conflicting positive heading
+        blip = ctrl.compute_command(
+            _make_lane(lateral_offset=-0.31, heading_error_rad=0.47, confidence=0.37),
+            frame_index=0,
+            timestamp_sec=0.0,
+        )
+        assert blip.wheel < 50.0
+
+        # After reset, low-confidence opposing heading must not cancel large offset
+        ctrl.reset()
+        post_reset = ctrl.compute_command(
+            _make_lane(lateral_offset=-0.51, heading_error_rad=0.30, confidence=0.27),
+            frame_index=1,
+            timestamp_sec=0.05,
+        )
+        assert post_reset.wheel < 35.0
+
+    def test_steering_speed_gain_slows_sharp_turns_without_affecting_straight(self) -> None:
+        base = PIDLaneController(
+            kp=50.0,
+            min_speed=15.0,
+            max_speed=55.0,
+            error_speed_gain=0.55,
+            steering_speed_gain=0.0,
+        )
+        corner_slow = PIDLaneController(
+            kp=50.0,
+            min_speed=15.0,
+            max_speed=55.0,
+            error_speed_gain=0.85,
+            steering_speed_gain=0.55,
+        )
+        assert corner_slow.compute_command(_make_lane(), 0, 0.0).speed == pytest.approx(
+            base.compute_command(_make_lane(), 0, 0.0).speed
+        )
+        turn = _make_lane(lateral_offset=-0.45, heading_error_rad=-0.10, confidence=0.8)
+        assert corner_slow.compute_command(turn, 1, 0.05).speed < base.compute_command(
+            turn, 1, 0.05
+        ).speed
+
 
 class TestPurePursuitController:
     def test_is_driving_controller_and_straight_driving(self) -> None:
@@ -316,6 +367,14 @@ class TestPurePursuitController:
     def test_invalid_configs_and_inputs_raise(self) -> None:
         with pytest.raises(ConfigurationError):
             PIDLaneController(min_speed=80.0, max_speed=40.0)
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(steering_speed_gain=-0.1)
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(heading_full_confidence=1.2)
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(conflict_heading_scale=1.5)
+        with pytest.raises(ConfigurationError):
+            PIDLaneController(conflict_offset_threshold=1.5)
         with pytest.raises(ConfigurationError):
             PurePursuitController(lookahead_ratio=1.5)
 

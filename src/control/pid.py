@@ -48,8 +48,12 @@ class PIDLaneController(DrivingController):
         max_speed: float = 85.0,
         error_speed_gain: float = 0.5,
         curvature_speed_gain: float = 25.0,
+        steering_speed_gain: float = 0.0,
         min_confidence: float = 0.2,
         low_confidence_speed: float = 15.0,
+        heading_full_confidence: float = 0.0,
+        conflict_heading_scale: float = 1.0,
+        conflict_offset_threshold: float = 0.25,
         default_dt_sec: float = 1.0 / 30.0,
         min_dt_sec: float = 1e-4,
     ) -> None:
@@ -88,6 +92,9 @@ class PIDLaneController(DrivingController):
         self._curvature_speed_gain: float = _validate_non_negative(
             curvature_speed_gain, "curvature_speed_gain"
         )
+        self._steering_speed_gain: float = _validate_non_negative(
+            steering_speed_gain, "steering_speed_gain"
+        )
 
         conf = _validate_non_negative(min_confidence, "min_confidence")
         if conf > 1.0:
@@ -102,6 +109,34 @@ class PIDLaneController(DrivingController):
                 f"low_confidence_speed must be <= 100.0, got {low_confidence_speed}."
             )
         self._low_confidence_speed: float = low_spd
+
+        heading_full_conf = _validate_non_negative(
+            heading_full_confidence, "heading_full_confidence"
+        )
+        if heading_full_conf > 1.0:
+            raise ConfigurationError(
+                f"heading_full_confidence must be in [0.0, 1.0], got {heading_full_confidence}."
+            )
+        self._heading_full_confidence: float = heading_full_conf
+
+        conflict_scale = _validate_non_negative(
+            conflict_heading_scale, "conflict_heading_scale"
+        )
+        if conflict_scale > 1.0:
+            raise ConfigurationError(
+                f"conflict_heading_scale must be in [0.0, 1.0], got {conflict_heading_scale}."
+            )
+        self._conflict_heading_scale: float = conflict_scale
+
+        conflict_thresh = _validate_non_negative(
+            conflict_offset_threshold, "conflict_offset_threshold"
+        )
+        if conflict_thresh > 1.0:
+            raise ConfigurationError(
+                "conflict_offset_threshold must be in [0.0, 1.0], "
+                f"got {conflict_offset_threshold}."
+            )
+        self._conflict_offset_threshold: float = conflict_thresh
 
         def_dt = _validate_non_negative(default_dt_sec, "default_dt_sec")
         min_dt = _validate_non_negative(min_dt_sec, "min_dt_sec")
@@ -169,9 +204,36 @@ class PIDLaneController(DrivingController):
                 timestamp_sec=ts,
             )
 
+        # Attenuate heading and derivative influence on low-confidence or
+        # conflicting curved edge detections so spurious heading spikes cannot
+        # override lateral offset.
+        if (
+            self._heading_full_confidence > self._min_confidence
+            and lane.confidence < self._heading_full_confidence
+        ):
+            conf_ratio = float(
+                np.clip(
+                    (lane.confidence - self._min_confidence)
+                    / (self._heading_full_confidence - self._min_confidence),
+                    0.0,
+                    1.0,
+                )
+            )
+            heading_scale = conf_ratio * conf_ratio
+            derivative_scale = conf_ratio
+        else:
+            heading_scale = 1.0
+            derivative_scale = 1.0
+
+        if self._conflict_heading_scale < 1.0 and lane.lateral_offset * lane.heading_error_rad < 0.0 and (
+            abs(lane.lateral_offset) >= self._conflict_offset_threshold
+            or lane.confidence < self._heading_full_confidence
+        ):
+            heading_scale *= self._conflict_heading_scale
+
         error = (
             self._lateral_weight * lane.lateral_offset
-            + self._heading_weight * lane.heading_error_rad
+            + (self._heading_weight * heading_scale) * lane.heading_error_rad
         )
 
         # Anti-windup: clamp integral state to [-integral_limit, integral_limit].
@@ -197,14 +259,21 @@ class PIDLaneController(DrivingController):
         steering_delta = (
             self._kp * error
             + self._ki * self._integral
-            + self._kd * self._filtered_derivative
+            + (self._kd * derivative_scale) * self._filtered_derivative
         )
         wheel = 50.0 + steering_delta
 
         # Adaptive forward speed: full max_speed on straightaway, smooth slowdown on curves.
+        steering_effort = min(1.0, abs(steering_delta) / 50.0)
+        effective_error = (
+            max(abs(error), abs(lane.lateral_offset))
+            if self._steering_speed_gain > 0.0
+            else abs(error)
+        )
         penalty = (
-            self._error_speed_gain * abs(error)
+            self._error_speed_gain * effective_error
             + self._curvature_speed_gain * abs(lane.curvature_rad_inv)
+            + self._steering_speed_gain * steering_effort
         )
         speed_span = self._max_speed - self._min_speed
         adaptive_speed = self._max_speed - min(1.0, penalty) * speed_span

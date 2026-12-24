@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 import math
+import statistics
 import threading
 
 from src.core.exceptions import (
@@ -76,6 +77,14 @@ class ReverseRecoveryConfig:
             (arms recovery, exits a pulse, and feeds the turn-direction memory).
         lost_debounce_frames: Consecutive lost frames required before a pulse starts.
         pulse_duration_sec: Duration of one reverse pulse in frame-timestamp seconds.
+        min_pulse_duration_sec: Minimum reverse pulse duration before a clean
+            re-acquire may abort the pulse early.
+        pulse_exit_confidence: Minimum lane confidence required on a clean
+            re-acquire frame to abort an active pulse.
+        pulse_exit_max_offset: Maximum ``|lateral_offset|`` allowed on a clean
+            re-acquire frame to abort an active pulse.
+        reacquire_confirm_frames: Consecutive clean re-acquire frames required
+            after ``min_pulse_duration_sec`` to abort an active pulse.
         max_pulse_frames: Hard frame cap per pulse in case timestamps stall.
         reverse_speed: Reverse throttle magnitude when swinging out of a turn.
         centered_reverse_speed: Gentler reverse magnitude when the lane was straight.
@@ -83,8 +92,10 @@ class ReverseRecoveryConfig:
             last turn direction (``50`` = full lock).
         straight_wheel_band: Remembered ``|wheel - 50|`` at or below which the last
             lane is considered straight (reverse centered).
-        direction_window_frames: Number of recent valid commands averaged to infer the
-            last turn direction.
+        direction_window_frames: Number of recent confident commands used (via
+            median) to infer the last turn direction.
+        direction_min_confidence: Minimum lane confidence required to record a
+            steering command into turn-direction memory.
         max_consecutive_pulses: Safety cap on reverse pulses without stable tracking;
             afterwards the car holds ``speed=0``.
         stable_frames_to_reset: Consecutive valid frames that re-arm the pulse budget.
@@ -93,14 +104,19 @@ class ReverseRecoveryConfig:
     lost_confidence: float = 0.0
     reacquire_confidence: float = 0.25
     lost_debounce_frames: int = 2
-    pulse_duration_sec: float = 0.55
+    pulse_duration_sec: float = 0.70
+    min_pulse_duration_sec: float = 0.25
+    pulse_exit_confidence: float = 0.40
+    pulse_exit_max_offset: float = 0.85
+    reacquire_confirm_frames: int = 2
     max_pulse_frames: int = 30
     reverse_speed: float = 55.0
     centered_reverse_speed: float = 35.0
     reverse_steering_offset: float = 50.0
-    straight_wheel_band: float = 10.0
-    direction_window_frames: int = 5
-    max_consecutive_pulses: int = 3
+    straight_wheel_band: float = 6.0
+    direction_window_frames: int = 12
+    direction_min_confidence: float = 0.45
+    max_consecutive_pulses: int = 4
     stable_frames_to_reset: int = 15
 
     def __post_init__(self) -> None:
@@ -123,16 +139,48 @@ class ReverseRecoveryConfig:
         _validate_int(
             self.lost_debounce_frames, "lost_debounce_frames", min_value=1, max_value=30
         )
+        pulse_dur = _validate_float(
+            self.pulse_duration_sec,
+            "pulse_duration_sec",
+            min_value=0.0,
+            max_value=3.0,
+            min_inclusive=False,
+        )
+        object.__setattr__(self, "pulse_duration_sec", pulse_dur)
+        min_pulse_dur = _validate_float(
+            self.min_pulse_duration_sec,
+            "min_pulse_duration_sec",
+            min_value=0.0,
+            max_value=pulse_dur,
+        )
+        object.__setattr__(self, "min_pulse_duration_sec", min_pulse_dur)
         object.__setattr__(
             self,
-            "pulse_duration_sec",
+            "pulse_exit_confidence",
             _validate_float(
-                self.pulse_duration_sec,
-                "pulse_duration_sec",
+                self.pulse_exit_confidence,
+                "pulse_exit_confidence",
                 min_value=0.0,
-                max_value=3.0,
+                max_value=1.0,
                 min_inclusive=False,
             ),
+        )
+        object.__setattr__(
+            self,
+            "pulse_exit_max_offset",
+            _validate_float(
+                self.pulse_exit_max_offset,
+                "pulse_exit_max_offset",
+                min_value=0.0,
+                max_value=1.0,
+                min_inclusive=False,
+            ),
+        )
+        _validate_int(
+            self.reacquire_confirm_frames,
+            "reacquire_confirm_frames",
+            min_value=1,
+            max_value=30,
         )
         _validate_int(self.max_pulse_frames, "max_pulse_frames", min_value=1, max_value=300)
         for name in ("reverse_speed", "centered_reverse_speed"):
@@ -173,6 +221,17 @@ class ReverseRecoveryConfig:
             "direction_window_frames",
             min_value=1,
             max_value=60,
+        )
+        object.__setattr__(
+            self,
+            "direction_min_confidence",
+            _validate_float(
+                self.direction_min_confidence,
+                "direction_min_confidence",
+                min_value=0.0,
+                max_value=1.0,
+                min_inclusive=False,
+            ),
         )
         _validate_int(
             self.max_consecutive_pulses,
@@ -247,6 +306,7 @@ class ReverseRecoveryController(DrivingController):
         self._pulses_used: int = 0
         self._pulse_start_sec: float = 0.0
         self._pulse_frames: int = 0
+        self._reacquire_frames: int = 0
         self._pulse_wheel: float = 50.0
         self._pulse_speed: float = self._config.reverse_speed
 
@@ -346,7 +406,7 @@ class ReverseRecoveryController(DrivingController):
 
         command = self._inner.compute_command(lane, frame_index, ts)
         with self._lock:
-            if self._enabled and self._is_valid(lane):
+            if self._enabled and self._is_direction_sample(lane):
                 self._recent_wheels.append(command.wheel)
         return command
 
@@ -363,15 +423,23 @@ class ReverseRecoveryController(DrivingController):
         reset_inner = False
 
         if self._state is RecoveryState.RECOVERING:
-            if valid:
+            elapsed = ts - self._pulse_start_sec
+            if elapsed >= cfg.min_pulse_duration_sec and self._is_clean_reacquire(lane):
+                self._reacquire_frames += 1
+            else:
+                self._reacquire_frames = 0
+
+            if self._reacquire_frames >= cfg.reacquire_confirm_frames:
                 self._state = RecoveryState.TRACKING
+                self._reacquire_frames = 0
                 reset_inner = True
             elif (
-                ts - self._pulse_start_sec >= cfg.pulse_duration_sec
+                elapsed >= cfg.pulse_duration_sec
                 or self._pulse_frames >= cfg.max_pulse_frames
             ):
                 self._state = RecoveryState.LOST
                 self._lost_frames = 0
+                self._reacquire_frames = 0
                 return (
                     ControlCommand.stop(frame_index=frame_index, timestamp_sec=ts),
                     True,
@@ -413,7 +481,7 @@ class ReverseRecoveryController(DrivingController):
         """Begin a reverse pulse steering opposite to the remembered turn direction."""
         cfg = self._config
         remembered = (
-            sum(self._recent_wheels) / len(self._recent_wheels)
+            float(statistics.median(self._recent_wheels))
             if self._recent_wheels
             else 50.0
         )
@@ -429,6 +497,7 @@ class ReverseRecoveryController(DrivingController):
         self._pulses_used += 1
         self._pulse_start_sec = ts
         self._pulse_frames = 1
+        self._reacquire_frames = 0
         self._lost_frames = 0
 
     def _reverse_command(self, frame_index: int, ts: float) -> ControlCommand:
@@ -445,6 +514,24 @@ class ReverseRecoveryController(DrivingController):
             and lane.confidence >= self._config.reacquire_confidence
         )
 
+    def _is_direction_sample(self, lane: LaneGeometry) -> bool:
+        min_conf = max(
+            self._config.reacquire_confidence,
+            self._config.direction_min_confidence,
+        )
+        return lane.centerline_points.shape[0] > 0 and lane.confidence >= min_conf
+
+    def _is_clean_reacquire(self, lane: LaneGeometry) -> bool:
+        min_conf = max(
+            self._config.reacquire_confidence,
+            self._config.pulse_exit_confidence,
+        )
+        return (
+            lane.centerline_points.shape[0] > 0
+            and lane.confidence >= min_conf
+            and abs(lane.lateral_offset) <= self._config.pulse_exit_max_offset
+        )
+
     def _clear_locked(self) -> None:
         self._recent_wheels.clear()
         self._state = RecoveryState.TRACKING
@@ -454,5 +541,6 @@ class ReverseRecoveryController(DrivingController):
         self._pulses_used = 0
         self._pulse_start_sec = 0.0
         self._pulse_frames = 0
+        self._reacquire_frames = 0
         self._pulse_wheel = 50.0
         self._pulse_speed = self._config.reverse_speed
