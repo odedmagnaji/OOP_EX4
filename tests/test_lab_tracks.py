@@ -441,6 +441,84 @@ class TestDarkOnLightVision:
         # Center of (44, 120) is x=82 -> negative offset; (120, 196) would be positive
         assert geometry.lateral_offset < -0.4
 
+    def test_whole_road_mode_tracks_outer_borders_and_half_lane_center(self) -> None:
+        identity = np.array(
+            [[0.0, 0.0], [239.0, 0.0], [239.0, 239.0], [0.0, 239.0]],
+            dtype=np.float32,
+        )
+        transformer = PerspectiveTransformer(identity, identity, (240, 240))
+        detector = ClassicalLaneDetector(
+            LaneImagePreprocessor(
+                transformer,
+                track_mode="dark_on_light",
+                use_blackhat_dark_filter=True,
+                edge_crop_ratio=0.0,
+            ),
+            LaneMath(degree=2, lookahead_ratio=0.75, half_lane_width_px=68.0),
+            window_margin_px=15,
+            min_lane_pixels=18,
+            lane_width_px=136.0,
+            min_lane_separation_px=26,
+            use_border_fusion=True,
+            whole_road_mode=True,
+            dark_floor_gray_max=105.0,
+        )
+
+        # Case 1: 3 lines visible (left outer=52, center dashed=120, right outer=188)
+        three_line = np.full((240, 240, 3), (155, 155, 155), dtype=np.uint8)
+        three_line[:, :30] = (75, 75, 75)
+        three_line[:, 210:] = (75, 75, 75)
+        cv2.line(three_line, (52, 0), (52, 239), (15, 15, 15), thickness=5)
+        cv2.line(three_line, (120, 0), (120, 239), (15, 15, 15), thickness=4)
+        cv2.line(three_line, (188, 0), (188, 239), (15, 15, 15), thickness=5)
+        g3 = detector.detect(FramePacket(image=three_line, frame_index=0, timestamp_sec=0.0))
+        assert g3.confidence > 0.6
+        assert g3.lateral_offset == pytest.approx(0.0, abs=0.08)
+
+        # Case 2: Only center dashed (120) + right outer (188) visible (half-lane spacing=68px)
+        # Must extrapolate from right outer onto whole-road center (120), NOT right half-lane (154)!
+        half_lane = np.full((240, 240, 3), (155, 155, 155), dtype=np.uint8)
+        half_lane[:, 206:] = (75, 75, 75)
+        cv2.line(half_lane, (120, 0), (120, 239), (15, 15, 15), thickness=4)
+        cv2.line(half_lane, (188, 0), (188, 239), (15, 15, 15), thickness=5)
+        g2 = detector.detect(FramePacket(image=half_lane, frame_index=1, timestamp_sec=0.033))
+        assert g2.confidence > 0.5
+        assert g2.lateral_offset == pytest.approx(0.0, abs=0.12)
+
+    def test_off_board_dark_floor_drops_confidence_to_zero(self) -> None:
+        identity = np.array(
+            [[0.0, 0.0], [239.0, 0.0], [239.0, 239.0], [0.0, 239.0]],
+            dtype=np.float32,
+        )
+        transformer = PerspectiveTransformer(identity, identity, (240, 240))
+        detector = ClassicalLaneDetector(
+            LaneImagePreprocessor(
+                transformer,
+                track_mode="dark_on_light",
+                use_blackhat_dark_filter=True,
+                edge_crop_ratio=0.0,
+            ),
+            LaneMath(degree=2, lookahead_ratio=0.75, half_lane_width_px=68.0),
+            window_margin_px=15,
+            min_lane_pixels=18,
+            lane_width_px=136.0,
+            min_lane_separation_px=26,
+            use_border_fusion=True,
+            whole_road_mode=True,
+            dark_floor_gray_max=105.0,
+        )
+
+        # Car drove off right edge of white foamboard onto dark grey floor (< 105)
+        off_board = np.full((240, 240, 3), (82, 82, 82), dtype=np.uint8)
+        off_board[:, :100] = (122, 122, 122)
+        cv2.line(off_board, (74, 0), (74, 239), (18, 18, 18), thickness=5)
+        cv2.line(off_board, (100, 0), (100, 239), (28, 28, 28), thickness=3)
+
+        geom = detector.detect(FramePacket(image=off_board, frame_index=0, timestamp_sec=0.0))
+        cmd = PIDLaneController().compute_command(geom, frame_index=0, timestamp_sec=0.0)
+        assert geom.confidence == 0.0
+        assert cmd.speed == 0.0
+
     def test_live_centerline_holds_and_bounds_hypothesis_switches(self) -> None:
         identity = np.array(
             [

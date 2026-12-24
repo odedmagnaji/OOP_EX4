@@ -43,6 +43,8 @@ class ClassicalLaneDetector(LaneDetector):
         use_border_fusion: bool | None = None,
         far_field_crop_ratio: float = 0.0,
         continuity_max_jump_px: float | None = None,
+        whole_road_mode: bool = False,
+        dark_floor_gray_max: float | None = None,
     ) -> None:
         """Configure the sliding-window detector and geometry math helper.
 
@@ -121,9 +123,26 @@ class ClassicalLaneDetector(LaneDetector):
             if continuity_max_jump_px is not None
             else None
         )
+        if not isinstance(whole_road_mode, bool):
+            raise ConfigurationError("whole_road_mode must be a bool.")
+        self._whole_road_mode: bool = whole_road_mode
+        if dark_floor_gray_max is not None and (
+            isinstance(dark_floor_gray_max, bool)
+            or not isinstance(dark_floor_gray_max, (int, float))
+            or not np.isfinite(dark_floor_gray_max)
+            or not (0.0 < float(dark_floor_gray_max) < 255.0)
+        ):
+            raise ConfigurationError(
+                "dark_floor_gray_max must be finite and in (0.0, 255.0) or None, "
+                f"got {dark_floor_gray_max}."
+            )
+        self._dark_floor_gray_max: float | None = (
+            float(dark_floor_gray_max) if dark_floor_gray_max is not None else None
+        )
         self._previous_geometry: LaneGeometry | None = None
         self._pending_center_x: float | None = None
         self._pending_center_count: int = 0
+        self._confirmed_pair_width_px: float | None = None
 
     def detect(self, frame: FramePacket) -> LaneGeometry:
         """Detect lane centerline geometry from ``frame`` in BEV coordinates.
@@ -179,6 +198,7 @@ class ClassicalLaneDetector(LaneDetector):
                 bev_gray, valid_mask = self._preprocessor.warp_surface_to_bev(frame)
                 surface_gray = bev_gray[hist_start_y:, :]
                 surface_valid = valid_mask[hist_start_y:, :]
+            self._confirmed_pair_width_px = None
             left_base, right_base = self._find_border_peaks(
                 histogram,
                 midpoint,
@@ -187,6 +207,21 @@ class ClassicalLaneDetector(LaneDetector):
                 surface_valid=surface_valid,
                 binary_region=histogram_region,
             )
+            if (
+                (left_base is not None or right_base is not None)
+                and self._dark_floor_gray_max is not None
+                and surface_gray is not None
+                and surface_valid is not None
+                and self._is_candidate_off_board(
+                    left_base,
+                    right_base,
+                    midpoint,
+                    surface_gray,
+                    surface_valid,
+                    histogram_region,
+                )
+            ):
+                return self._empty_detection(bev_w)
         else:
             left_peak_val = int(np.max(histogram[:midpoint])) if midpoint > 0 else 0
             right_peak_val = int(np.max(histogram[midpoint:])) if midpoint < bev_w else 0
@@ -355,6 +390,8 @@ class ClassicalLaneDetector(LaneDetector):
             if valid_pixels.size >= 20:
                 track_bright = float(np.percentile(valid_pixels, 80))
                 dark_threshold = track_bright - 32.0
+                if self._dark_floor_gray_max is not None:
+                    dark_threshold = max(dark_threshold, self._dark_floor_gray_max)
 
         # Reject step-edge artifacts where an immediate exterior strip drops
         # directly onto the dark off-board floor instead of bright track surface.
@@ -389,6 +426,49 @@ class ClassicalLaneDetector(LaneDetector):
             peaks = filtered_peaks
             if not peaks:
                 return (None, None)
+
+        if self._whole_road_mode and len(peaks) >= 3:
+            triple_candidates: list[tuple[int, int, float]] = []
+            for i in range(len(peaks)):
+                for j in range(i + 1, len(peaks)):
+                    for k in range(j + 1, len(peaks)):
+                        p_left, p_mid, p_right = peaks[i], peaks[j], peaks[k]
+                        span = p_right - p_left
+                        if span < self._min_lane_separation_px:
+                            continue
+                        mid_err = abs(p_mid - 0.5 * (p_left + p_right))
+                        if mid_err > max(8.0, 0.22 * span):
+                            continue
+                        if (
+                            dark_threshold is not None
+                            and surface_gray is not None
+                            and surface_valid is not None
+                            and binary_region is not None
+                        ):
+                            interior_dark = self._dark_surface_fraction(
+                                surface_gray,
+                                surface_valid,
+                                binary_region,
+                                p_left + 4,
+                                p_right - 4,
+                                dark_threshold,
+                            )
+                            if interior_dark is not None and interior_dark >= 0.30:
+                                continue
+                        center_x = 0.5 * (p_left + p_right)
+                        ref_x = (
+                            expected_center_x
+                            if expected_center_x is not None
+                            else float(midpoint)
+                        )
+                        score = abs(center_x - ref_x) + 0.5 * mid_err
+                        triple_candidates.append((p_left, p_right, score))
+            if triple_candidates:
+                best_left, best_right, _ = min(
+                    triple_candidates, key=lambda item: item[2]
+                )
+                self._confirmed_pair_width_px = float(best_right - best_left)
+                return (best_left, best_right)
 
         candidate_pairs = [
             (left, right)
@@ -444,6 +524,63 @@ class ClassicalLaneDetector(LaneDetector):
             if width_error <= max(8.0, 0.35 * self._lane_width_px):
                 return best_pair
 
+            # In whole-road mode, a pair separated by ~half road width is
+            # (center_dashed, outer_border): extrapolate from the outer border
+            # so the target stays on the whole-road center instead of a half-lane.
+            if self._whole_road_mode:
+                half_w = 0.5 * self._lane_width_px
+                half_pairs = [
+                    pair
+                    for pair in candidate_pairs
+                    if abs((pair[1] - pair[0]) - half_w) <= max(10.0, 0.35 * half_w)
+                ]
+                if half_pairs:
+                    p_left, p_right = min(
+                        half_pairs,
+                        key=lambda pair: abs((pair[1] - pair[0]) - half_w),
+                    )
+                    right_ext_dark: float | None = None
+                    left_ext_dark: float | None = None
+                    if (
+                        dark_threshold is not None
+                        and surface_gray is not None
+                        and surface_valid is not None
+                        and binary_region is not None
+                    ):
+                        ext_span = int(round(half_w))
+                        right_ext_dark = self._dark_surface_fraction(
+                            surface_gray,
+                            surface_valid,
+                            binary_region,
+                            p_right + 4,
+                            p_right + ext_span,
+                            dark_threshold,
+                        )
+                        left_ext_dark = self._dark_surface_fraction(
+                            surface_gray,
+                            surface_valid,
+                            binary_region,
+                            p_left - ext_span,
+                            p_left - 4,
+                            dark_threshold,
+                        )
+                    right_is_outer = right_ext_dark is not None and right_ext_dark >= 0.25
+                    left_is_outer = left_ext_dark is not None and left_ext_dark >= 0.25
+                    if right_is_outer and not left_is_outer:
+                        return (None, p_right)
+                    if left_is_outer and not right_is_outer:
+                        return (p_left, None)
+                    ref_x = (
+                        expected_center_x
+                        if expected_center_x is not None
+                        else float(midpoint)
+                    )
+                    # If p_right is right outer border, whole-road center is ~p_left.
+                    # If p_left is left outer border, whole-road center is ~p_right.
+                    if abs(float(p_left) - ref_x) <= abs(float(p_right) - ref_x):
+                        return (None, p_right)
+                    return (p_left, None)
+
         single = max(peaks, key=lambda peak: smooth[peak])
         if (
             dark_threshold is not None
@@ -452,24 +589,39 @@ class ClassicalLaneDetector(LaneDetector):
             and binary_region is not None
         ):
             lane_w = int(round(self._lane_width_px))
+            check_span = min(lane_w, 72) if self._whole_road_mode else lane_w
+            interior_thresh = (
+                self._dark_floor_gray_max
+                if self._dark_floor_gray_max is not None
+                else dark_threshold
+            )
+            interior_ratio_thresh = (
+                0.40 if self._dark_floor_gray_max is not None else 0.25
+            )
             left_interior_dark = self._dark_surface_fraction(
                 surface_gray,
                 surface_valid,
                 binary_region,
-                single - lane_w + 4,
+                single - check_span + 4,
                 single - 4,
-                dark_threshold,
+                interior_thresh,
             )
             right_interior_dark = self._dark_surface_fraction(
                 surface_gray,
                 surface_valid,
                 binary_region,
                 single + 4,
-                single + lane_w - 4,
-                dark_threshold,
+                single + check_span - 4,
+                interior_thresh,
             )
-            left_off_board = left_interior_dark is not None and left_interior_dark >= 0.25
-            right_off_board = right_interior_dark is not None and right_interior_dark >= 0.25
+            left_off_board = (
+                left_interior_dark is not None
+                and left_interior_dark >= interior_ratio_thresh
+            )
+            right_off_board = (
+                right_interior_dark is not None
+                and right_interior_dark >= interior_ratio_thresh
+            )
             if left_off_board and right_off_board:
                 return (None, None)
             if right_off_board and not left_off_board:
@@ -487,6 +639,90 @@ class ClassicalLaneDetector(LaneDetector):
             return (None, single)
 
         return (single, None) if single < midpoint else (None, single)
+
+    def _is_candidate_off_board(
+        self,
+        left_base: int | None,
+        right_base: int | None,
+        midpoint: int,
+        surface_gray: np.ndarray,
+        surface_valid: np.ndarray,
+        binary_region: np.ndarray,
+    ) -> bool:
+        """Return True if the candidate road interior or car side is dark off-board floor."""
+        if self._dark_floor_gray_max is None:
+            return False
+        bev_w = surface_gray.shape[1]
+        lane_w = int(round(self._lane_width_px))
+        if left_base is not None and right_base is not None:
+            cand_left, cand_right = left_base, right_base
+        elif left_base is not None:
+            cand_left, cand_right = left_base, left_base + lane_w
+        elif right_base is not None:
+            cand_left, cand_right = right_base - lane_w, right_base
+        else:
+            return True
+
+        interior_dark = self._dark_surface_fraction(
+            surface_gray,
+            surface_valid,
+            binary_region,
+            cand_left + 4,
+            cand_right - 4,
+            self._dark_floor_gray_max,
+        )
+        if interior_dark is not None and interior_dark > 0.40:
+            return True
+
+        right_near_dark = self._dark_surface_fraction(
+            surface_gray,
+            surface_valid,
+            binary_region,
+            midpoint,
+            min(bev_w, midpoint + 48),
+            self._dark_floor_gray_max,
+        )
+        right_half_dark = self._dark_surface_fraction(
+            surface_gray,
+            surface_valid,
+            binary_region,
+            midpoint,
+            bev_w,
+            self._dark_floor_gray_max,
+        )
+        if (
+            right_near_dark is not None
+            and right_near_dark > 0.45
+            and right_half_dark is not None
+            and right_half_dark > 0.75
+        ):
+            return True
+
+        left_near_dark = self._dark_surface_fraction(
+            surface_gray,
+            surface_valid,
+            binary_region,
+            max(0, midpoint - 48),
+            midpoint,
+            self._dark_floor_gray_max,
+        )
+        left_half_dark = self._dark_surface_fraction(
+            surface_gray,
+            surface_valid,
+            binary_region,
+            0,
+            midpoint,
+            self._dark_floor_gray_max,
+        )
+        if (
+            left_near_dark is not None
+            and left_near_dark > 0.45
+            and left_half_dark is not None
+            and left_half_dark > 0.75
+        ):
+            return True
+
+        return False
 
     def _empty_detection(self, bev_width: int) -> LaneGeometry:
         """Return empty geometry and clear any incomplete continuity confirmation."""
@@ -666,9 +902,14 @@ class ClassicalLaneDetector(LaneDetector):
                 )
                 if np.any(lane_widths <= 0.0):
                     return 0.0
+                expected_width = (
+                    self._confirmed_pair_width_px
+                    if self._confirmed_pair_width_px is not None
+                    else self._lane_width_px
+                )
                 width_error = float(
-                    np.median(np.abs(lane_widths - self._lane_width_px))
-                    / self._lane_width_px
+                    np.median(np.abs(lane_widths - expected_width))
+                    / expected_width
                 )
                 quality *= 1.0 / (1.0 + (width_error / 0.25) ** 2)
         return quality
