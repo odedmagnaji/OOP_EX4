@@ -91,7 +91,10 @@ class TestTechFPVCarConfig:
         assert cfg.control_port == 23458
         assert cfg.rtsp_url == "rtsp://172.16.11.1/live/ch00_1"
         assert cfg.steering_center == 0x70
-        assert cfg.steering_min == 0x40
+        assert cfg.steering_min == 0x20
+        assert (cfg.steering_center - cfg.steering_min) == (
+            cfg.steering_max - cfg.steering_center
+        ) == 80
         assert cfg.steering_max == 0xC0
         assert cfg.invert_steering is False
         assert cfg.throttle_stop == 0x80
@@ -269,7 +272,7 @@ class TestTechFPVPacketBuilder:
             < right
             <= cfg.steering_max
         )
-        assert neutral - left == 48
+        assert neutral - left == 80
         assert right - neutral == 80
         assert left == cfg.steering_min
         assert right == cfg.steering_max

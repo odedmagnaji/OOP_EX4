@@ -80,10 +80,10 @@ class TechFPVCarConfig:
     car_ip: str = "172.16.11.1"
     control_port: int = 23458
     rtsp_url: str = "rtsp://172.16.11.1/live/ch00_1"
-    # Trimmed neutral at 112 leaves 48 left / 80 right byte steps; physical travel
-    # symmetry still requires the Stage 7 real-car check.
+    # Trimmed neutral at 112 with steering_min=32 / steering_max=192 gives
+    # symmetric 80 left / 80 right byte steps for full turning authority.
     steering_center: int = 0x70
-    steering_min: int = 0x40
+    steering_min: int = 0x20
     steering_max: int = 0xC0
     invert_steering: bool = False
     throttle_stop: int = 0x80
