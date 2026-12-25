@@ -173,6 +173,7 @@ def create_lab_pipeline(
         continuity_max_jump_px=30.0 if is_live else None,
         whole_road_mode=is_live,
         dark_floor_gray_max=105.0 if is_live else None,
+        corridor_mode=is_live,
     )
     controller = PIDLaneController(
         kp=26.0 if is_live else cfg.kp,
@@ -197,7 +198,7 @@ def create_lab_pipeline(
         turn_coast_max_frames=13 if is_live else 0,
         turn_coast_speed=cfg.min_speed,
     )
-    renderer = FPVOverlayRenderer(transformer)
+    renderer = FPVOverlayRenderer(transformer, show_corridor_overlay=is_live)
     tech_hw = TechFPVSimProfile()
     kinematics = BicycleKinematicsModel(
         wheelbase_m=tech_hw.wheelbase_m,

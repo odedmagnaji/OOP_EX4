@@ -1,0 +1,127 @@
+"""Targeted unit tests for the 2D Drivable Corridor analyzer and live overlay."""
+
+from __future__ import annotations
+
+import time
+
+import cv2
+import numpy as np
+
+from src.core.models import ControlCommand, FramePacket
+from src.geom.perspective import PerspectiveTransformer
+from src.vision.corridor import DrivableCorridorAnalyzer
+from src.vision.overlay_renderer import FPVOverlayRenderer
+
+
+def _white_bev(h: int = 240, w: int = 240) -> tuple[np.ndarray, np.ndarray]:
+    bgr = np.full((h, w, 3), (235, 235, 235), dtype=np.uint8)
+    valid = np.ones((h, w), dtype=bool)
+    return bgr, valid
+
+
+def test_corridor_seals_pinhole_glare_leak_and_blocks_white_island() -> None:
+    """A 2px glare pinhole in a solid border must seal so Flood-Fill cannot leak to the white island."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    raw_bin = np.zeros((240, 240), dtype=np.uint8)
+
+    # Solid left border at x=70 and solid right border at x=190 (road center = 130).
+    # Left of x=70 is an empty bright white island (adjacent loop margin).
+    cv2.line(raw_bin, (70, 0), (70, 239), 255, thickness=6)
+    cv2.line(raw_bin, (190, 0), (190, 239), 255, thickness=6)
+    # Punch a 2-pixel glare pinhole in the left solid border at y=120..121!
+    raw_bin[120:122, 66:75] = 0
+
+    # Add short dashed centerline segments down the middle of the real road (x=130).
+    for y0 in (20, 75, 130, 185):
+        cv2.line(raw_bin, (130, y0), (130, y0 + 22), 255, thickness=5)
+
+    res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence > 0.65
+    assert res.target_bev_xy is not None
+    tx, _ = res.target_bev_xy
+    # Target must stay inside the real road [70, 190] near x=130, never leaking into x < 70.
+    assert 95.0 <= tx <= 165.0
+    assert res.geometry.left_points is not None
+    assert float(np.min(res.geometry.left_points[:, 0])) >= 62.0
+
+
+def test_corridor_tracks_90_degree_horizontal_left_curve_without_conf_drop() -> None:
+    """A 90-degree horizontal left curve must stay high-confidence, steer left, and trigger early slowdown."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    raw_bin = np.zeros((240, 240), dtype=np.uint8)
+
+    # Top horizontal outer wall blocking straight ahead across y=110.
+    cv2.line(raw_bin, (0, 110), (185, 110), 255, thickness=8)
+    # Right outer wall going up from bottom-right (185, 239) to corner (185, 110).
+    cv2.line(raw_bin, (185, 110), (185, 239), 255, thickness=8)
+    # Inner bottom-left corner wall curving from (75, 239) to (75, 185) then left to (0, 185).
+    cv2.line(raw_bin, (75, 185), (75, 239), 255, thickness=8)
+    cv2.line(raw_bin, (0, 185), (75, 185), 255, thickness=8)
+
+    res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence > 0.55
+    assert res.geometry.heading_error_rad < -0.35
+    assert res.geometry.turn_ahead_strength > 0.45
+    assert res.geometry.turn_ahead_direction < -0.30
+    assert res.d_forward_ratio < 0.65
+    assert res.target_bev_xy is not None
+    assert res.target_bev_xy[0] < 110.0
+
+
+def test_corridor_wall_repulsion_pushes_away_from_close_left_and_right_borders() -> None:
+    """Approaching either solid border must trigger inward Wall Repulsion."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+
+    # Case 1: Car bumper (x=120) is very close to LEFT solid border at x=104 (clearance ~16px at 240p = 8px at 120p).
+    bin_near_left = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_near_left, (104, 0), (104, 239), 255, thickness=6)
+    cv2.line(bin_near_left, (224, 0), (224, 239), 255, thickness=6)
+    res_left = analyzer.analyze(bin_near_left, bgr, valid, dark_floor_gray_max=105.0)
+    assert res_left.left_clearance_px < 26.0
+    assert res_left.geometry.lateral_offset > 0.40
+
+    # Case 2: Mirror — car bumper (x=120) is very close to RIGHT solid border at x=136.
+    bin_near_right = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_near_right, (16, 0), (16, 239), 255, thickness=6)
+    cv2.line(bin_near_right, (136, 0), (136, 239), 255, thickness=6)
+    res_right = analyzer.analyze(bin_near_right, bgr, valid, dark_floor_gray_max=105.0)
+    assert res_right.right_clearance_px < 26.0
+    assert res_right.geometry.lateral_offset < -0.40
+
+
+def test_corridor_dashes_not_walls_speed_and_corridor_overlay() -> None:
+    """Centerline dashes stay free space (d_forward ~1.0), analyzer is fast, and overlay draws corridor."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    raw_bin = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(raw_bin, (56, 0), (56, 239), 255, thickness=6)
+    cv2.line(raw_bin, (184, 0), (184, 239), 255, thickness=6)
+    # Paint dark dashes directly into both raw_bin AND bgr (dark V < 105) along x=120.
+    for y0 in (15, 70, 125, 180):
+        cv2.line(raw_bin, (120, y0), (120, y0 + 22), 255, thickness=5)
+        cv2.line(bgr, (120, y0), (120, y0 + 22), (20, 20, 20), thickness=5)
+
+    t0 = time.perf_counter()
+    for _ in range(10):
+        res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
+    avg_ms = (time.perf_counter() - t0) * 100.0
+
+    assert res.d_forward_ratio > 0.85
+    assert res.geometry.turn_ahead_strength == 0.0
+    assert abs(res.geometry.lateral_offset) < 0.20
+    assert avg_ms < 15.0
+
+    # Verify live corridor overlay renders without mutating input frame.
+    transformer = PerspectiveTransformer.from_normalized(640, 360, bev_size=(240, 240))
+    renderer = FPVOverlayRenderer(transformer, show_corridor_overlay=True)
+    img = np.full((360, 640, 3), 220, dtype=np.uint8)
+    orig = img.copy()
+    pkt = FramePacket(image=img, frame_index=0, timestamp_sec=0.0)
+    cmd = ControlCommand.clamped(wheel=50.0, speed=35.0)
+    overlay = renderer.render(pkt, res.geometry, cmd)
+    assert np.array_equal(img, orig)
+    assert np.count_nonzero(np.all(overlay == renderer.YELLOW_BGR, axis=2)) > 10
+    assert np.count_nonzero(np.all(overlay == (0, 210, 80), axis=2)) > 10

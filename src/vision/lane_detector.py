@@ -11,6 +11,7 @@ from src.core.exceptions import ConfigurationError, InvalidFrameError, LaneDetec
 from src.core.interfaces import LaneDetector
 from src.core.models import FramePacket, LaneGeometry
 from src.geom.lane_math import LaneMath
+from src.vision.corridor import DrivableCorridorAnalyzer
 from src.vision.preprocessor import LaneImagePreprocessor
 
 
@@ -45,6 +46,7 @@ class ClassicalLaneDetector(LaneDetector):
         continuity_max_jump_px: float | None = None,
         whole_road_mode: bool = False,
         dark_floor_gray_max: float | None = None,
+        corridor_mode: bool = False,
     ) -> None:
         """Configure the sliding-window detector and geometry math helper.
 
@@ -139,6 +141,12 @@ class ClassicalLaneDetector(LaneDetector):
         self._dark_floor_gray_max: float | None = (
             float(dark_floor_gray_max) if dark_floor_gray_max is not None else None
         )
+        if not isinstance(corridor_mode, bool):
+            raise ConfigurationError("corridor_mode must be a bool.")
+        self._corridor_mode: bool = corridor_mode
+        self._corridor_analyzer: DrivableCorridorAnalyzer | None = (
+            DrivableCorridorAnalyzer() if corridor_mode else None
+        )
         self._previous_geometry: LaneGeometry | None = None
         self._pending_center_x: float | None = None
         self._pending_center_count: int = 0
@@ -189,8 +197,9 @@ class ClassicalLaneDetector(LaneDetector):
             raise InvalidFrameError(
                 f"frame must be a FramePacket, got {type(frame).__name__}."
             )
-        bev_v, valid = self._preprocessor.warp_surface_to_bev(frame)
-        bev_lab, _ = self._preprocessor.warp_lab_to_bev(frame)
+        bev_bgr, valid = self._preprocessor.warp_bev_bgr(frame)
+        bev_v = np.max(bev_bgr, axis=2)
+        bev_lab = cv2.cvtColor(bev_bgr, cv2.COLOR_BGR2Lab)
         raw_bin = self._preprocessor.preprocess(frame)
         h, w = bev_v.shape
         y0 = int(round(0.50 * h))
@@ -231,6 +240,17 @@ class ClassicalLaneDetector(LaneDetector):
             )
 
         raw_binary_bev = self._preprocessor.preprocess(frame)
+        if self._corridor_mode and self._corridor_analyzer is not None:
+            bev_bgr, valid_mask = self._preprocessor.warp_bev_bgr(frame)
+            corridor_res = self._corridor_analyzer.analyze(
+                raw_binary_bev,
+                bev_bgr,
+                valid_mask,
+                dark_floor_gray_max=self._dark_floor_gray_max,
+                calibrated_surface_lab=self._calibrated_surface_lab,
+            )
+            return corridor_res.geometry
+
         binary_bev = raw_binary_bev.copy()
         bev_h, bev_w = binary_bev.shape
         active_raw_bev: np.ndarray | None = None

@@ -31,6 +31,7 @@ class FPVOverlayRenderer(FrameRenderer):
         *,
         centerline_color: tuple[int, int, int] = YELLOW_BGR,
         centerline_thickness: int = 4,
+        show_corridor_overlay: bool = False,
     ) -> None:
         """Initialize the overlay renderer.
 
@@ -61,6 +62,7 @@ class FPVOverlayRenderer(FrameRenderer):
         self._transformer = transformer
         self._centerline_color = centerline_color
         self._centerline_thickness = centerline_thickness
+        self._show_corridor_overlay = bool(show_corridor_overlay)
         self._live_loop_ms: float | None = None
         self._live_age_ms: float | None = None
         self._live_fps: float | None = None
@@ -103,6 +105,19 @@ class FPVOverlayRenderer(FrameRenderer):
             and lane.confidence > 0.0
             and lane.centerline_points.shape[0] >= 2
         ):
+            if self._show_corridor_overlay:
+                for edge_pts in (lane.left_points, lane.right_points):
+                    if edge_pts is not None and edge_pts.shape[0] >= 2:
+                        fpv_edge = self._transformer.points_to_fpv(edge_pts)
+                        edge_poly = np.round(fpv_edge).astype(np.int32).reshape(-1, 1, 2)
+                        cv2.polylines(
+                            canvas,
+                            [edge_poly],
+                            isClosed=False,
+                            color=(0, 210, 80),
+                            thickness=2,
+                            lineType=cv2.LINE_AA,
+                        )
             fpv_pts = self._transformer.points_to_fpv(lane.centerline_points)
             poly_pts = np.round(fpv_pts).astype(np.int32).reshape(-1, 1, 2)
             cv2.polylines(
@@ -113,6 +128,10 @@ class FPVOverlayRenderer(FrameRenderer):
                 thickness=self._centerline_thickness,
                 lineType=cv2.LINE_AA,
             )
+            if self._show_corridor_overlay and poly_pts.shape[0] >= 1:
+                tip = tuple(int(v) for v in poly_pts[-1, 0])
+                cv2.circle(canvas, tip, 7, (0, 255, 128), thickness=-1, lineType=cv2.LINE_AA)
+                cv2.circle(canvas, tip, 7, (0, 80, 0), thickness=2, lineType=cv2.LINE_AA)
 
         self._draw_hud(
             canvas,

@@ -180,6 +180,15 @@ class LaneImagePreprocessor:
             cv2.MORPH_RECT, (5, 47)
         )
         self._valid_bev_mask_cache: dict[tuple[int, int], np.ndarray] = {}
+        # Precompute the top source-ROI row (with margin for morphological kernels)
+        # so dark-on-light blackhat filtering skips irrelevant sky/ceiling rows.
+        bev_w, bev_h = self._transformer.bev_size
+        bev_corners = np.array(
+            [[0.0, 0.0], [float(bev_w - 1), 0.0], [float(bev_w - 1), float(bev_h - 1)], [0.0, float(bev_h - 1)]],
+            dtype=np.float64,
+        )
+        fpv_corners = self._transformer.points_to_fpv(bev_corners)
+        self._roi_min_y: int = max(0, int(math.floor(float(np.min(fpv_corners[:, 1])))) - 28)
 
     @property
     def transformer(self) -> PerspectiveTransformer:
@@ -365,7 +374,12 @@ class LaneImagePreprocessor:
             self._track_mode == "dark_on_light"
             and self._use_blackhat_dark_filter
         ):
-            mask = self.extract_mask(img)
+            y0 = self._roi_min_y if self._roi_min_y < img.shape[0] - 32 else 0
+            if y0 > 0:
+                mask = np.zeros(img.shape[:2], dtype=np.uint8)
+                mask[y0:, :] = self.extract_mask(img[y0:, :])
+            else:
+                mask = self.extract_mask(img)
             return cv2.warpPerspective(
                 mask,
                 self._transformer.matrix,
@@ -423,13 +437,11 @@ class LaneImagePreprocessor:
             self._valid_bev_mask_cache[shape_key] = valid_mask
         return (bev_gray, valid_mask)
 
-    def warp_lab_to_bev(self, frame: FramePacket) -> tuple[np.ndarray, np.ndarray]:
-        """Warp the frame to BEV and convert to CIE Lab along with a valid-FOV mask.
+    def warp_bev_bgr(self, frame: FramePacket) -> tuple[np.ndarray, np.ndarray]:
+        """Warp the BGR frame once to BEV along with the cached in-FOV valid mask.
 
-        Returns:
-            Tuple ``(bev_lab, valid_mask)`` where ``bev_lab`` has shape
-            ``(H_bev, W_bev, 3)`` ``uint8`` in OpenCV CIE Lab space and
-            ``valid_mask`` marks in-FOV pixels.
+        Avoids redundant perspective warps when both V-channel brightness and
+        CIE Lab color are needed in the same frame.
 
         Raises:
             InvalidFrameError: If ``frame`` is not a ``FramePacket``.
@@ -442,7 +454,6 @@ class LaneImagePreprocessor:
         if self._camera_matrix is not None and self._dist_coeffs is not None:
             img = cv2.undistort(img, self._camera_matrix, self._dist_coeffs)
         bev_bgr = self._transformer.warp_to_bev(img, border_value=(0, 0, 0))
-        bev_lab = cv2.cvtColor(bev_bgr, cv2.COLOR_BGR2Lab)
         shape_key = (int(img.shape[0]), int(img.shape[1]))
         valid_mask = self._valid_bev_mask_cache.get(shape_key)
         if valid_mask is None:
@@ -457,4 +468,10 @@ class LaneImagePreprocessor:
             )
             valid_mask = warped_ones > 0
             self._valid_bev_mask_cache[shape_key] = valid_mask
+        return (bev_bgr, valid_mask)
+
+    def warp_lab_to_bev(self, frame: FramePacket) -> tuple[np.ndarray, np.ndarray]:
+        """Warp the frame to BEV and convert to CIE Lab along with a valid-FOV mask."""
+        bev_bgr, valid_mask = self.warp_bev_bgr(frame)
+        bev_lab = cv2.cvtColor(bev_bgr, cv2.COLOR_BGR2Lab)
         return (bev_lab, valid_mask)

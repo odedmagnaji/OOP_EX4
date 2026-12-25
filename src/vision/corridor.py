@@ -1,0 +1,664 @@
+"""2D Drivable Corridor analyzer (Wall Mask + Flood-Fill + Distance Transform).
+
+Operates on a downscaled BEV grid (default ``120x120``) for sub-2ms live
+execution. Continuous dark lane boundaries and off-mat regions form watertight
+walls; disconnected centerline dashes remain free space and act as a gentle
+centering magnet inside the flooded corridor.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import cv2
+import numpy as np
+
+from src.core.models import LaneGeometry
+
+
+@dataclass(frozen=True, slots=True)
+class CorridorResult:
+    """Output of a single 2D drivable-corridor analysis pass."""
+
+    geometry: LaneGeometry
+    d_forward_ratio: float
+    left_clearance_px: float
+    right_clearance_px: float
+    target_bev_xy: tuple[float, float] | None
+
+
+class DrivableCorridorAnalyzer:
+    """Fast 2D drivable-corridor estimator using Wall Mask, Flood-Fill, and Distance Transform.
+
+    Designed as an opt-in Live detector helper that handles straightaways,
+    angled corners, and 90-degree horizontal bends without fixed lane-width
+    extrapolation or left/right border-flip ambiguity.
+    """
+
+    def __init__(
+        self,
+        *,
+        grid_size: int = 120,
+        solid_min_span_px: int = 38,
+        solid_min_area_px: int = 130,
+        wall_margin_px: float = 16.0,
+        wall_repulsion_gain: float = 0.55,
+        chroma_off_mat_dist: float = 18.0,
+        dash_magnet_weight: float = 4.0,
+        min_corridor_area_px: int = 220,
+    ) -> None:
+        """Configure corridor grid size, wall thresholds, and repulsion gains."""
+        self._grid: int = int(grid_size)
+        self._solid_min_span: int = int(solid_min_span_px)
+        self._solid_min_area: int = int(solid_min_area_px)
+        self._wall_margin_px: float = float(wall_margin_px)
+        self._wall_repulsion_gain: float = float(wall_repulsion_gain)
+        self._chroma_off_mat_dist: float = float(chroma_off_mat_dist)
+        self._dash_magnet_weight: float = float(dash_magnet_weight)
+        self._min_corridor_area: int = int(min_corridor_area_px)
+
+        self._close_3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self._close_5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self._dilate_3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+
+        # Precompute polar ray unit vectors for [-80 deg, +80 deg] in 2-deg steps.
+        angles_deg = np.arange(-80.0, 80.1, 2.0, dtype=np.float64)
+        self._ray_angles_rad: np.ndarray = np.deg2rad(angles_deg)
+        self._ray_sin: np.ndarray = np.sin(self._ray_angles_rad)
+        self._ray_cos: np.ndarray = np.cos(self._ray_angles_rad)
+        self._ray_radii: np.ndarray = np.arange(6.0, 108.0, 2.0, dtype=np.float64)
+        # Precompute (num_rays, num_radii) integer offsets relative to seed.
+        self._ray_dx: np.ndarray = np.round(
+            self._ray_sin[:, None] * self._ray_radii[None, :]
+        ).astype(np.int32)
+        self._ray_dy: np.ndarray = np.round(
+            -self._ray_cos[:, None] * self._ray_radii[None, :]
+        ).astype(np.int32)
+        self._smooth_kernel: np.ndarray = np.ones(5, dtype=np.float64) / 5.0
+
+        self._prev_target_x: float | None = None
+        self._prev_target_y: float | None = None
+
+    def reset(self) -> None:
+        """Clear temporal smoothing state."""
+        self._prev_target_x = None
+        self._prev_target_y = None
+
+    def analyze(
+        self,
+        raw_binary_bev: np.ndarray,
+        bev_bgr: np.ndarray,
+        valid_mask: np.ndarray,
+        *,
+        dark_floor_gray_max: float | None = 105.0,
+        calibrated_surface_lab: np.ndarray | None = None,
+    ) -> CorridorResult:
+        """Compute drivable corridor geometry, forward clearance, and wall repulsion."""
+        orig_h, orig_w = raw_binary_bev.shape
+        g = self._grid
+        scale_x = float(orig_w) / float(g)
+        scale_y = float(orig_h) / float(g)
+
+        bin_s = (
+            cv2.resize(raw_binary_bev, (g, g), interpolation=cv2.INTER_AREA) > 40
+        ).astype(np.uint8) * 255
+        bgr_s = cv2.resize(bev_bgr, (g, g), interpolation=cv2.INTER_AREA)
+        valid_s = (
+            cv2.resize(
+                valid_mask.astype(np.uint8), (g, g), interpolation=cv2.INTER_NEAREST
+            )
+            > 0
+        )
+        v_s = np.max(bgr_s, axis=2)
+        lab_s = cv2.cvtColor(bgr_s, cv2.COLOR_BGR2Lab)
+
+        off_mat_s, surface_on_mat = self._build_off_mat_mask(
+            v_s,
+            lab_s,
+            valid_s,
+            bin_s,
+            dark_floor_gray_max=dark_floor_gray_max,
+            calibrated_surface_lab=calibrated_surface_lab,
+        )
+
+        wall_mask_s, dash_mask_s = self._build_wall_and_dash_masks(bin_s, off_mat_s)
+
+        free_u8 = np.where(wall_mask_s, np.uint8(0), np.uint8(255))
+        seed = self._find_bumper_seed(free_u8)
+        if seed is None:
+            return CorridorResult(
+                geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
+                d_forward_ratio=0.0,
+                left_clearance_px=0.0,
+                right_clearance_px=0.0,
+                target_bev_xy=None,
+            )
+
+        seed_x, seed_y = seed
+        corridor_s = self._flood_fill_corridor(free_u8, seed_x, seed_y)
+        corridor_area = int(np.count_nonzero(corridor_s))
+        if corridor_area < self._min_corridor_area:
+            return CorridorResult(
+                geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
+                d_forward_ratio=0.0,
+                left_clearance_px=0.0,
+                right_clearance_px=0.0,
+                target_bev_xy=None,
+            )
+
+        dist_s = cv2.distanceTransform(corridor_s, cv2.DIST_L2, 5)
+        max_dist = float(np.max(dist_s))
+        if max_dist < 4.0:
+            return CorridorResult(
+                geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
+                d_forward_ratio=0.0,
+                left_clearance_px=0.0,
+                right_clearance_px=0.0,
+                target_bev_xy=None,
+            )
+
+        # Gentle dashed-centerline magnet strictly inside the safe corridor interior.
+        corridor_dashes = np.where(
+            (dash_mask_s > 0) & (corridor_s > 0), np.float32(1.0), np.float32(0.0)
+        )
+        if float(np.max(corridor_dashes)) > 0.0:
+            dash_field = cv2.GaussianBlur(corridor_dashes, (15, 15), 0)
+            dash_max = float(np.max(dash_field))
+            if dash_max > 1e-6:
+                dash_field /= dash_max
+            score_map = dist_s + (
+                self._dash_magnet_weight * dash_field * (dist_s > 6.0).astype(np.float32)
+            )
+        else:
+            score_map = dist_s
+
+        d_forward_ratio = self._compute_forward_clearance_ratio(
+            corridor_s, dist_s, seed_x, seed_y
+        )
+        left_clear, right_clear = self._compute_side_clearances(
+            corridor_s, seed_x, seed_y
+        )
+
+        # Cast vectorized polar rays inside corridor_s (stopping at first wall).
+        best_theta_rad, best_ray_len, target_x, target_y = self._select_polar_target(
+            corridor_s,
+            score_map,
+            seed_x,
+            seed_y,
+            max_dist=max_dist,
+            d_forward_ratio=d_forward_ratio,
+        )
+
+        # Wall repulsion: push inward whenever either side approaches a solid boundary.
+        repulsion = 0.0
+        margin = self._wall_margin_px
+        if left_clear < margin:
+            repulsion += self._wall_repulsion_gain * ((margin - left_clear) / margin)
+        if right_clear < margin:
+            repulsion -= self._wall_repulsion_gain * ((margin - right_clear) / margin)
+
+        # Normalized lateral offset in [-1, 1] combining target x and wall repulsion.
+        norm_half_w = max(18.0, min(36.0, max_dist * 1.15))
+        raw_offset = (target_x - (0.5 * float(g))) / norm_half_w + repulsion
+        lateral_offset = float(np.clip(raw_offset, -1.0, 1.0))
+
+        # Heading error in radians matches LaneGeometry convention (+ right, - left).
+        heading_error_rad = float(best_theta_rad)
+
+        # Early slowdown & turn-ahead cue derived directly from d_forward_ratio!
+        slowdown_strength = float(
+            np.clip((0.78 - d_forward_ratio) / (0.78 - 0.28), 0.0, 1.0)
+        )
+        if slowdown_strength >= 0.20:
+            ta_dir = float(np.clip(best_theta_rad / 0.85, -1.0, 1.0))
+            if abs(best_theta_rad) < 0.14:
+                ta_dir = 0.0
+            ta_strength = slowdown_strength
+        else:
+            ta_dir = 0.0
+            ta_strength = 0.0
+
+        # Confidence combines corridor area, width clearance, and unobstructed ray depth.
+        area_score = min(1.0, float(corridor_area) / 2200.0)
+        width_score = min(1.0, max_dist / 20.0)
+        depth_score = min(1.0, best_ray_len / 55.0)
+        confidence = float(
+            np.clip(
+                0.35 * area_score + 0.35 * width_score + 0.30 * depth_score,
+                0.22,
+                0.95,
+            )
+        )
+
+        # Build centerline polyline from bumper through corridor ridge to target (in 240p BEV).
+        centerline_bev = self._build_centerline_polyline(
+            corridor_s,
+            score_map,
+            seed_x,
+            seed_y,
+            target_x,
+            target_y,
+            scale_x=scale_x,
+            scale_y=scale_y,
+        )
+        # Fit a clean polynomial on centerline_bev for LaneGeometry compatibility.
+        poly_coeffs = self._fit_centerline_poly(centerline_bev, orig_w)
+
+        # Extract left and right corridor wall edges for overlay visualization.
+        left_edge_bev, right_edge_bev = self._extract_corridor_edges(
+            corridor_s, scale_x=scale_x, scale_y=scale_y
+        )
+
+        geometry = LaneGeometry(
+            centerline_points=centerline_bev,
+            poly_coeffs=poly_coeffs,
+            lateral_offset=lateral_offset,
+            heading_error_rad=heading_error_rad,
+            confidence=confidence,
+            left_points=left_edge_bev if left_edge_bev.shape[0] >= 2 else None,
+            right_points=right_edge_bev if right_edge_bev.shape[0] >= 2 else None,
+            curvature_rad_inv=0.0,
+            is_extrapolated=False,
+            turn_ahead_direction=ta_dir,
+            turn_ahead_strength=ta_strength,
+            surface_on_mat=surface_on_mat,
+        )
+        return CorridorResult(
+            geometry=geometry,
+            d_forward_ratio=d_forward_ratio,
+            left_clearance_px=left_clear * scale_x,
+            right_clearance_px=right_clear * scale_x,
+            target_bev_xy=(target_x * scale_x, target_y * scale_y),
+        )
+
+    def _build_off_mat_mask(
+        self,
+        v_s: np.ndarray,
+        lab_s: np.ndarray,
+        valid_s: np.ndarray,
+        bin_s: np.ndarray,
+        *,
+        dark_floor_gray_max: float | None,
+        calibrated_surface_lab: np.ndarray | None,
+    ) -> tuple[np.ndarray, bool]:
+        """Classify off-mat pixels via V-channel darkness and CIE Lab chroma distance."""
+        g = self._grid
+        lower_y = int(round(0.45 * g))
+        lower_valid = valid_s[lower_y:, :] & (bin_s[lower_y:, :] == 0)
+        lower_v = v_s[lower_y:, :][lower_valid]
+        dark_thresh = (
+            float(dark_floor_gray_max) if dark_floor_gray_max is not None else 90.0
+        )
+        if lower_v.size >= 15:
+            track_bright = float(np.percentile(lower_v, 80))
+            dark_thresh = max(dark_thresh, track_bright - 32.0)
+
+        non_marking = bin_s == 0
+        off_mat = (~valid_s) | (non_marking & (v_s < dark_thresh))
+
+        ref_ab: tuple[float, float] | None = None
+        if calibrated_surface_lab is not None:
+            ref_ab = (
+                float(calibrated_surface_lab[1]),
+                float(calibrated_surface_lab[2]),
+            )
+        else:
+            near_y = int(round(0.55 * g))
+            near_valid = valid_s[near_y:, :] & (bin_s[near_y:, :] == 0)
+            near_lab = lab_s[near_y:, :][near_valid]
+            if near_lab.shape[0] >= 25:
+                med_ab = np.median(near_lab[:, 1:3], axis=0)
+                ref_ab = (float(med_ab[0]), float(med_ab[1]))
+
+        if ref_ab is not None:
+            da = lab_s[:, :, 1].astype(np.float32) - ref_ab[0]
+            db = lab_s[:, :, 2].astype(np.float32) - ref_ab[1]
+            chroma_dist = np.hypot(da, db)
+            off_mat = off_mat | (non_marking & (chroma_dist >= self._chroma_off_mat_dist))
+
+        sy0, sy1 = int(round(0.65 * g)), int(round(0.96 * g))
+        sx0, sx1 = int(round(0.25 * g)), int(round(0.75 * g))
+        near_roi = valid_s[sy0:sy1, sx0:sx1] & (bin_s[sy0:sy1, sx0:sx1] == 0)
+        near_count = int(np.count_nonzero(near_roi))
+        surface_on_mat = True
+        if near_count >= 12:
+            off_frac = float(
+                np.count_nonzero(off_mat[sy0:sy1, sx0:sx1][near_roi])
+            ) / float(near_count)
+            surface_on_mat = off_frac < 0.55
+
+        return (off_mat, surface_on_mat)
+
+    def _build_wall_and_dash_masks(
+        self, bin_s: np.ndarray, off_mat_s: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Separate continuous solid borders (watertight walls) from short dashes."""
+        # Close tiny 1-2px glare pinholes on solid lines without bridging dash gaps.
+        closed_s = cv2.morphologyEx(bin_s, cv2.MORPH_CLOSE, self._close_3)
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            closed_s, connectivity=8
+        )
+        if num_labels <= 1:
+            empty = np.zeros_like(bin_s)
+            return (off_mat_s.copy(), empty)
+
+        widths = stats[:, cv2.CC_STAT_WIDTH]
+        heights = stats[:, cv2.CC_STAT_HEIGHT]
+        areas = stats[:, cv2.CC_STAT_AREA]
+        max_dim = np.maximum(widths, heights)
+
+        is_solid = (max_dim >= self._solid_min_span) | (areas >= self._solid_min_area)
+        is_solid[0] = False
+
+        # If a central solid line sits symmetrically between two flanking solid
+        # borders (e.g., synthetic 3-solid-line test or merged double dash), keep
+        # the outer borders as walls and treat the center line as a guide/dash.
+        solid_ids = np.flatnonzero(is_solid)
+        if solid_ids.size >= 3:
+            cxs = np.array([float(centroids[i][0]) for i in solid_ids])
+            order = np.argsort(cxs)
+            ordered_ids = solid_ids[order]
+            ordered_x = cxs[order]
+            for idx in range(1, ordered_ids.size - 1):
+                left_gap = ordered_x[idx] - ordered_x[idx - 1]
+                right_gap = ordered_x[idx + 1] - ordered_x[idx]
+                span = ordered_x[idx + 1] - ordered_x[idx - 1]
+                if (
+                    10.0 <= left_gap <= 55.0
+                    and 10.0 <= right_gap <= 55.0
+                    and abs(left_gap - right_gap) <= 0.30 * span
+                ):
+                    is_solid[ordered_ids[idx]] = False
+
+        is_dash = (~is_solid) & (areas >= 8)
+        is_dash[0] = False
+
+        solid_s = np.where(is_solid[labels], np.uint8(255), np.uint8(0))
+        dash_s = np.where(is_dash[labels], np.uint8(255), np.uint8(0))
+
+        # Watertight sealing: close 2-4px pinholes and dilate 1px so diagonal
+        # borders are strictly 4-connected and cannot leak during Flood-Fill.
+        solid_sealed = cv2.morphologyEx(solid_s, cv2.MORPH_CLOSE, self._close_5)
+        solid_sealed = cv2.dilate(solid_sealed, self._dilate_3, iterations=1)
+
+        # Ensure dark anti-aliased fringes around classified dashes never enter off_mat.
+        dash_halo = cv2.dilate(dash_s, self._close_5, iterations=1) > 0
+        wall_mask = (solid_sealed > 0) | (off_mat_s & ~dash_halo)
+        return (wall_mask, dash_s)
+
+    def _find_bumper_seed(self, free_u8: np.ndarray) -> tuple[int, int] | None:
+        """Find a safe free-space Flood-Fill seed near the bottom-center car bumper."""
+        g = self._grid
+        nom_x = g // 2
+        nom_y = g - 5
+        if free_u8[nom_y, nom_x] > 0:
+            return (nom_x, nom_y)
+
+        # Fallback: nearest free pixel in a small bottom-center search window.
+        y0, y1 = max(0, g - 26), g
+        x0, x1 = max(0, nom_x - 24), min(g, nom_x + 25)
+        ys, xs = np.nonzero(free_u8[y0:y1, x0:x1])
+        if xs.size == 0:
+            return None
+        abs_x = xs + x0
+        abs_y = ys + y0
+        d2 = np.square(abs_x - nom_x) + np.square(abs_y - nom_y)
+        best_i = int(np.argmin(d2))
+        return (int(abs_x[best_i]), int(abs_y[best_i]))
+
+    @staticmethod
+    def _flood_fill_corridor(
+        free_u8: np.ndarray, seed_x: int, seed_y: int
+    ) -> np.ndarray:
+        """Flood-fill 4-connected drivable free space from ``(seed_x, seed_y)``."""
+        h, w = free_u8.shape
+        work = free_u8.copy()
+        ff_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
+        cv2.floodFill(work, ff_mask, (seed_x, seed_y), 128, flags=4)
+        return np.where(work == 128, np.uint8(255), np.uint8(0))
+
+    @staticmethod
+    def _compute_forward_clearance_ratio(
+        corridor_s: np.ndarray,
+        dist_s: np.ndarray,
+        seed_x: int,
+        seed_y: int,
+    ) -> float:
+        """Measure unobstructed straight-ahead distance ratio in ``[0.0, 1.0]``."""
+        w = corridor_s.shape[1]
+        x0 = max(0, seed_x - 4)
+        x1 = min(w, seed_x + 5)
+        y_hit = 0
+        for y in range(seed_y, -1, -1):
+            strip = corridor_s[y, x0:x1]
+            if int(np.count_nonzero(strip)) < max(1, strip.size // 2) or dist_s[y, seed_x] < 4.0:
+                y_hit = y
+                break
+        return float(max(0, seed_y - y_hit)) / float(max(1, seed_y))
+
+    @staticmethod
+    def _compute_side_clearances(
+        corridor_s: np.ndarray, seed_x: int, seed_y: int
+    ) -> tuple[float, float]:
+        """Measure near-bumper distance (in 120p px) to left and right corridor walls."""
+        h, w = corridor_s.shape
+        sample_ys = [
+            max(0, min(h - 1, seed_y - dy)) for dy in (2, 8, 16)
+        ]
+        left_vals: list[float] = []
+        right_vals: list[float] = []
+        for y in sample_ys:
+            if corridor_s[y, seed_x] == 0:
+                continue
+            row = corridor_s[y, :]
+            # Walk left
+            left_zeros = np.flatnonzero(row[:seed_x] == 0)
+            l_dist = float(seed_x - int(left_zeros[-1])) if left_zeros.size > 0 else float(seed_x)
+            # Walk right
+            right_zeros = np.flatnonzero(row[seed_x:] == 0)
+            r_dist = float(int(right_zeros[0])) if right_zeros.size > 0 else float(w - 1 - seed_x)
+            left_vals.append(l_dist)
+            right_vals.append(r_dist)
+        if not left_vals:
+            return (0.0, 0.0)
+        return (float(np.min(left_vals)), float(np.min(right_vals)))
+
+    def _select_polar_target(
+        self,
+        corridor_s: np.ndarray,
+        score_map: np.ndarray,
+        seed_x: int,
+        seed_y: int,
+        *,
+        max_dist: float,
+        d_forward_ratio: float,
+    ) -> tuple[float, float, float, float]:
+        """Cast vectorized polar rays inside ``corridor_s`` and pick the optimal target."""
+        g = self._grid
+        rx = seed_x + self._ray_dx
+        ry = seed_y + self._ray_dy
+        in_bounds = (rx >= 0) & (rx < g) & (ry >= 0) & (ry < g)
+        rx_c = np.clip(rx, 0, g - 1)
+        ry_c = np.clip(ry, 0, g - 1)
+
+        is_free = in_bounds & (corridor_s[ry_c, rx_c] > 0)
+        # Stop each ray at its first wall pixel (cumulative AND along radius axis).
+        unblocked = np.cumprod(is_free.astype(np.uint8), axis=1).astype(bool)
+        steps_clear = np.sum(unblocked, axis=1)
+        ray_lens = np.where(
+            steps_clear > 0,
+            self._ray_radii[np.clip(steps_clear - 1, 0, self._ray_radii.size - 1)],
+            0.0,
+        )
+
+        # Average clearance score along each ray's unobstructed segment.
+        ray_scores_raw = score_map[ry_c, rx_c] * unblocked
+        denom = np.maximum(steps_clear, 1).astype(np.float64)
+        mean_clearance = np.sum(ray_scores_raw, axis=1) / denom
+
+        # Combined ray objective: deep unobstructed reach + wide medial-axis clearance.
+        capped_len = np.minimum(ray_lens, 92.0)
+        ray_objective = capped_len * (0.35 + 0.65 * (mean_clearance / max(1.0, max_dist)))
+
+        # When a wall blocks straight ahead (d_forward_ratio < 0.65, e.g. a 90-deg
+        # L-turn), straight rays can be occluded by the inner corner and favor the
+        # dead-end outer corner pocket. Use the flooded corridor's own upper-band
+        # medial-axis opening to bias toward the true turn exit around the corner.
+        turn_opening_bias = 0.0
+        if d_forward_ratio < 0.65:
+            y_band_hi = max(8, seed_y - 14)
+            band_scores = score_map[:y_band_hi, :]
+            total_w = float(np.sum(band_scores))
+            if total_w > 1.0:
+                xs_grid = np.arange(g, dtype=np.float64)[None, :]
+                open_cx = float(np.sum(band_scores * xs_grid)) / total_w
+                turn_opening_bias = float(
+                    np.clip((open_cx - float(seed_x)) / 24.0, -1.0, 1.0)
+                )
+                if abs(turn_opening_bias) >= 0.25:
+                    # Boost rays aligned with the flooded turn exit; penalize dead-end side.
+                    dir_sign = math.copysign(1.0, turn_opening_bias)
+                    align = np.clip(self._ray_sin * dir_sign, -0.5, 1.0)
+                    ray_objective = ray_objective * (1.0 + 0.85 * abs(turn_opening_bias) * align)
+
+        smooth_obj = np.convolve(ray_objective, self._smooth_kernel, mode="same")
+
+        best_idx = int(np.argmax(smooth_obj))
+        best_theta = float(self._ray_angles_rad[best_idx])
+        best_len = float(ray_lens[best_idx])
+
+        # Dynamic lookahead shrinks smoothly when a sharp curve/wall closes in ahead.
+        dynamic_lookahead = float(
+            np.clip(26.0 + 34.0 * d_forward_ratio, 26.0, 58.0)
+        )
+        r_target = min(dynamic_lookahead, max(12.0, 0.78 * best_len))
+        tx = float(np.clip(seed_x + math.sin(best_theta) * r_target, 0.0, float(g - 1)))
+        ty = float(np.clip(seed_y - math.cos(best_theta) * r_target, 0.0, float(g - 1)))
+
+        # Snap target slightly toward the local medial-axis peak inside a small box
+        # so the lookahead point always sits centered between both walls.
+        bx0 = max(0, int(round(tx)) - 6)
+        bx1 = min(g, int(round(tx)) + 7)
+        by0 = max(0, int(round(ty)) - 6)
+        by1 = min(g, int(round(ty)) + 7)
+        patch = score_map[by0:by1, bx0:bx1]
+        if patch.size > 0 and float(np.max(patch)) > 0.0:
+            py, px = np.unravel_index(int(np.argmax(patch)), patch.shape)
+            tx = float(bx0 + int(px))
+            ty = float(by0 + int(py))
+            best_theta = math.atan2(tx - float(seed_x), max(1.0, float(seed_y) - ty))
+
+        # If a sharp L-turn is opening around an inner corner, blend target toward
+        # the flooded corridor's exit ridge so the car initiates the turn cleanly.
+        if d_forward_ratio < 0.65 and abs(turn_opening_bias) >= 0.30:
+            y_band_hi = max(8, seed_y - 14)
+            band_scores = score_map[:y_band_hi, :]
+            if float(np.max(band_scores)) > 0.0:
+                xs_grid = np.arange(g, dtype=np.float64)[None, :]
+                ys_grid = np.arange(y_band_hi, dtype=np.float64)[:, None]
+                # Weight points further toward the open turn side slightly higher.
+                dir_w = np.maximum(
+                    0.1,
+                    1.0 + 0.8 * turn_opening_bias * ((xs_grid - float(seed_x)) / 30.0),
+                )
+                w_map = band_scores * dir_w
+                w_sum = float(np.sum(w_map))
+                if w_sum > 1e-6:
+                    exit_x = float(np.sum(w_map * xs_grid)) / w_sum
+                    exit_y = float(np.sum(w_map * ys_grid)) / w_sum
+                    tx = 0.35 * tx + 0.65 * exit_x
+                    ty = 0.35 * ty + 0.65 * exit_y
+                    best_theta = math.atan2(tx - float(seed_x), max(1.0, float(seed_y) - ty))
+
+        return (best_theta, best_len, tx, ty)
+
+    @staticmethod
+    def _build_centerline_polyline(
+        corridor_s: np.ndarray,
+        score_map: np.ndarray,
+        seed_x: int,
+        seed_y: int,
+        target_x: float,
+        target_y: float,
+        *,
+        scale_x: float,
+        scale_y: float,
+    ) -> np.ndarray:
+        """Sample a smooth centerline path from bumper to target in original BEV coords."""
+        num_pts = 14
+        ts = np.linspace(0.0, 1.0, num_pts, dtype=np.float64)
+        xs = float(seed_x) + ts * (target_x - float(seed_x))
+        ys = float(seed_y) + ts * (target_y - float(seed_y))
+        g = corridor_s.shape[0]
+        # Gently snap interior points toward the local row-wise medial ridge.
+        for i in range(1, num_pts - 1):
+            iy = int(np.clip(round(ys[i]), 0, g - 1))
+            ix = int(np.clip(round(xs[i]), 0, g - 1))
+            lo = max(0, ix - 8)
+            hi = min(g, ix + 9)
+            row_scores = score_map[iy, lo:hi]
+            if row_scores.size > 0 and float(np.max(row_scores)) > 0.0:
+                best_x = float(lo + int(np.argmax(row_scores)))
+                xs[i] = 0.5 * xs[i] + 0.5 * best_x
+        return np.column_stack((xs * scale_x, ys * scale_y)).astype(np.float64)
+
+    @staticmethod
+    def _fit_centerline_poly(centerline_bev: np.ndarray, orig_w: int) -> np.ndarray:
+        """Fit a degree-2 (or linear fallback) polynomial ``x(y)`` to ``centerline_bev``."""
+        ys = centerline_bev[:, 1]
+        xs = centerline_bev[:, 0]
+        if float(np.ptp(ys)) <= 1e-3:
+            return np.array([0.0, 0.0, float(np.mean(xs))], dtype=np.float64)
+        try:
+            deg = 2 if (centerline_bev.shape[0] >= 5 and float(np.ptp(ys)) >= 30.0) else 1
+            coeffs = np.polyfit(ys, xs, deg=deg)
+            if not np.all(np.isfinite(coeffs)):
+                return np.array([0.0, 0.0, float(orig_w) / 2.0], dtype=np.float64)
+            if deg == 1:
+                return np.array([0.0, float(coeffs[0]), float(coeffs[1])], dtype=np.float64)
+            return np.asarray(coeffs, dtype=np.float64)
+        except (np.linalg.LinAlgError, ValueError):
+            return np.array([0.0, 0.0, float(orig_w) / 2.0], dtype=np.float64)
+
+    @staticmethod
+    def _extract_corridor_edges(
+        corridor_s: np.ndarray, *, scale_x: float, scale_y: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Extract left and right boundary polylines of the flooded corridor for HUD overlay."""
+        g = corridor_s.shape[0]
+        left_pts: list[tuple[float, float]] = []
+        right_pts: list[tuple[float, float]] = []
+        for y in range(g - 3, 4, -5):
+            xs = np.flatnonzero(corridor_s[y, :] > 0)
+            if xs.size >= 6:
+                left_pts.append((float(xs[0]) * scale_x, float(y) * scale_y))
+                right_pts.append((float(xs[-1]) * scale_x, float(y) * scale_y))
+        left_arr = (
+            np.asarray(left_pts, dtype=np.float64)
+            if left_pts
+            else np.empty((0, 2), dtype=np.float64)
+        )
+        right_arr = (
+            np.asarray(right_pts, dtype=np.float64)
+            if right_pts
+            else np.empty((0, 2), dtype=np.float64)
+        )
+        return (left_arr, right_arr)
+
+    @staticmethod
+    def _empty_geometry(
+        bev_width: int, *, surface_on_mat: bool = True
+    ) -> LaneGeometry:
+        return LaneGeometry(
+            centerline_points=np.empty((0, 2), dtype=np.float64),
+            poly_coeffs=np.array([0.0, 0.0, float(bev_width) / 2.0], dtype=np.float64),
+            lateral_offset=0.0,
+            heading_error_rad=0.0,
+            confidence=0.0,
+            left_points=None,
+            right_points=None,
+            curvature_rad_inv=0.0,
+            is_extrapolated=False,
+            surface_on_mat=surface_on_mat,
+        )
