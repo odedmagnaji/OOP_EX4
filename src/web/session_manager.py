@@ -155,6 +155,7 @@ class PipelineManager:
         self._latest_jpeg_seq: int = -1
         self._active_base_renderer: object | None = None
         self._active_detector: object | None = None
+        self._active_engine: RaceEngine | None = None
 
         self._active_controller: LiveSwitchableController | None = None
         self._active_recovery: ReverseRecoveryController | None = None
@@ -745,6 +746,8 @@ class PipelineManager:
                 close_source=True,
                 close_actuator=True,
             )
+            with self._lock:
+                self._active_engine = engine
             engine.run(reset_source=config.mode != "live")
 
             with self._lock:
@@ -811,6 +814,7 @@ class PipelineManager:
                 self._active_simulator = None
                 self._active_base_renderer = None
                 self._active_detector = None
+                self._active_engine = None
 
     def _is_preview_active(self) -> bool:
         with self._lock:
@@ -840,7 +844,9 @@ class PipelineManager:
                     if self._loop_ms <= 0.0
                     else (0.8 * self._loop_ms + 0.2 * inst_loop_ms)
                 )
-            if frame.capture_monotonic_sec is not None:
+            if self._active_engine is not None and self._active_engine.last_control_latency_ms > 0.0:
+                self._frame_age_ms = self._active_engine.last_control_latency_ms
+            elif frame.capture_monotonic_sec is not None:
                 self._frame_age_ms = max(0.0, (now - frame.capture_monotonic_sec) * 1000.0)
             if self._last_frame_index is not None and frame.frame_index > self._last_frame_index + 1:
                 self._dropped_frames += frame.frame_index - self._last_frame_index - 1

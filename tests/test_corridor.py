@@ -228,3 +228,43 @@ def test_thin_bristol_sliver_against_off_mat_floor_returns_zero_confidence() -> 
     assert res.d_forward_ratio < 0.22
 
 
+def test_upper_corridor_bend_triggers_early_slowdown_and_preturn_before_wall() -> None:
+    """Upper-third rightward bend must trigger early slowdown and pre-turn while lower road is straight."""
+    from src.sim.presets import create_lab_pipeline
+
+    analyzer = DrivableCorridorAnalyzer()
+    _, _, live_pid, _, _ = create_lab_pipeline((640, 360), use_blackhat_dark_filter=True)
+    bgr, valid = _white_bev()
+    raw_bin = np.zeros((240, 240), dtype=np.uint8)
+
+    # Straight lower road centered at x=120 (y=120..239), bending sharply right in upper third (y=0..120).
+    left_pts = np.array([[64, 239], [64, 130], [110, 60], [150, 0]], dtype=np.int32)
+    right_pts = np.array([[176, 239], [176, 130], [220, 60], [239, 10]], dtype=np.int32)
+    cv2.polylines(raw_bin, [left_pts.reshape(-1, 1, 2)], False, 255, thickness=6)
+    cv2.polylines(raw_bin, [right_pts.reshape(-1, 1, 2)], False, 255, thickness=6)
+
+    res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence > 0.70
+    assert res.geometry.turn_ahead_strength >= 0.45
+    assert res.geometry.turn_ahead_direction > 0.25
+
+    cmd = live_pid.compute_command(res.geometry, frame_index=0, timestamp_sec=0.0)
+    assert cmd.speed <= 22.0
+    assert cmd.wheel > 58.0
+
+
+def test_quadratic_wall_repulsion_is_quiet_on_straight_and_strong_near_wall() -> None:
+    """Slightly off-center straightaway (>11px at 120p) stays calm without full-lock kick."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+
+    # Car at x=120 with left border at x=76 (clearance ~22px at 120p) and right border at x=156
+    # (clearance ~18px at 120p > 11px wall_margin_px -> zero wall repulsion kick).
+    bin_mild = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_mild, (76, 0), (76, 239), 255, thickness=6)
+    cv2.line(bin_mild, (156, 0), (156, 239), 255, thickness=6)
+    res_mild = analyzer.analyze(bin_mild, bgr, valid, dark_floor_gray_max=105.0)
+    assert abs(res_mild.geometry.lateral_offset) < 0.30
+
+
+

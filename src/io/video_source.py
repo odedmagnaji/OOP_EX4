@@ -171,6 +171,7 @@ class OpenCVVideoSource(FrameSource):
             float(max_frame_age_sec) if max_frame_age_sec is not None else None
         )
         self._latest_lock: threading.Lock = threading.Lock()
+        self._frame_ready_event: threading.Event = threading.Event()
         self._latest_frame: FramePacket | None = None
         self._latest_received_monotonic: float | None = None
         self._last_frame_received_monotonic: float | None = None
@@ -326,6 +327,14 @@ class OpenCVVideoSource(FrameSource):
             source_id=self._source_id,
         )
 
+    def wait_for_frame(self, timeout_sec: float = 0.05) -> bool:
+        """Block until a fresh live frame arrives or ``timeout_sec`` elapses."""
+        ev = getattr(self, "_frame_ready_event", None)
+        if ev is None or not getattr(self, "_is_live", False) or getattr(self, "_closed", False):
+            time.sleep(0.001)
+            return False
+        return bool(ev.wait(timeout=max(0.0, float(timeout_sec))))
+
     def _read_latest_live_frame(self) -> FramePacket | None:
         with self._latest_lock:
             if self._stream_error is not None:
@@ -334,6 +343,7 @@ class OpenCVVideoSource(FrameSource):
             received = self._latest_received_monotonic
             self._latest_frame = None
             self._latest_received_monotonic = None
+            self._frame_ready_event.clear()
         if packet is None or received is None:
             return None
         if (
@@ -390,9 +400,11 @@ class OpenCVVideoSource(FrameSource):
                     self._latest_frame = packet
                     self._latest_received_monotonic = received
                     self._last_frame_received_monotonic = received
+                    self._frame_ready_event.set()
         finally:
             with self._latest_lock:
                 self._stream_finished = True
+                self._frame_ready_event.set()
 
     def reset(self) -> None:
         """Seek a video file source back to frame 0 and reset frame indexing."""
@@ -419,6 +431,7 @@ class OpenCVVideoSource(FrameSource):
         """Release the underlying ``cv2.VideoCapture`` idempotently."""
         if not self._closed:
             self._closed = True
+            self._frame_ready_event.set()
             try:
                 self._cap.release()
             except cv2.error as exc:
@@ -493,6 +506,7 @@ class FFmpegRTSPVideoSource(FrameSource):
         )
         self._latest_lock: threading.Lock = threading.Lock()
         self._first_frame_event: threading.Event = threading.Event()
+        self._frame_ready_event: threading.Event = threading.Event()
         self._latest_frame: FramePacket | None = None
         self._latest_received_monotonic: float | None = None
         self._last_frame_received_monotonic: float | None = None
@@ -537,7 +551,7 @@ class FFmpegRTSPVideoSource(FrameSource):
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                bufsize=512,
+                bufsize=0,
             )
         except OSError as exc:
             raise MediaIOError(f"Failed to launch ffmpeg for {self._rtsp_url}: {exc}") from exc
@@ -600,6 +614,12 @@ class FFmpegRTSPVideoSource(FrameSource):
         """Maximum live frame age in seconds, or ``None`` if disabled."""
         return self._max_frame_age_sec
 
+    def wait_for_frame(self, timeout_sec: float = 0.05) -> bool:
+        """Block until the next RTSP frame is ready or ``timeout_sec`` elapses."""
+        if self._closed:
+            return False
+        return self._frame_ready_event.wait(timeout=max(0.0, float(timeout_sec)))
+
     def read_frame(self) -> FramePacket | None:
         """Return the latest non-stale frame without blocking, or ``None``."""
         if self._closed:
@@ -611,6 +631,7 @@ class FFmpegRTSPVideoSource(FrameSource):
             received = self._latest_received_monotonic
             self._latest_frame = None
             self._latest_received_monotonic = None
+            self._frame_ready_event.clear()
         if packet is None or received is None:
             return None
         if (
@@ -659,6 +680,7 @@ class FFmpegRTSPVideoSource(FrameSource):
                     self._latest_frame = packet
                     self._latest_received_monotonic = received
                     self._last_frame_received_monotonic = received
+                    self._frame_ready_event.set()
                 self._first_frame_event.set()
         except Exception as exc:
             if not self._closed:
@@ -666,9 +688,11 @@ class FFmpegRTSPVideoSource(FrameSource):
                     self._stream_error = MediaIOError(
                         f"FFmpeg pipe read failed for {self._rtsp_url}: {exc}"
                     )
+                    self._frame_ready_event.set()
         finally:
             with self._latest_lock:
                 self._stream_finished = True
+                self._frame_ready_event.set()
             self._first_frame_event.set()
 
     def reset(self) -> None:
@@ -680,6 +704,7 @@ class FFmpegRTSPVideoSource(FrameSource):
         """Terminate the ffmpeg subprocess and join the reader thread idempotently."""
         if not self._closed:
             self._closed = True
+            self._frame_ready_event.set()
             try:
                 if self._proc.poll() is None:
                     self._proc.terminate()

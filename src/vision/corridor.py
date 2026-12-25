@@ -43,8 +43,8 @@ class DrivableCorridorAnalyzer:
         solid_min_span_px: int = 58,
         solid_wide_curve_width_px: int = 42,
         solid_wide_curve_area_px: int = 120,
-        wall_margin_px: float = 16.0,
-        wall_repulsion_gain: float = 0.55,
+        wall_margin_px: float = 11.0,
+        wall_repulsion_gain: float = 0.65,
         chroma_off_mat_dist: float = 18.0,
         dash_magnet_weight: float = 6.0,
         min_corridor_area_px: int = 220,
@@ -223,13 +223,16 @@ class DrivableCorridorAnalyzer:
             d_forward_ratio=d_forward_ratio,
         )
 
-        # Wall repulsion: push inward whenever either side approaches a solid boundary.
+        # Quadratic wall repulsion: zero interference near lane center, smooth
+        # progressive inward push when either side gets within wall_margin_px.
         repulsion = 0.0
         margin = self._wall_margin_px
         if left_clear < margin:
-            repulsion += self._wall_repulsion_gain * ((margin - left_clear) / margin)
+            frac = (margin - left_clear) / margin
+            repulsion += self._wall_repulsion_gain * (frac * frac)
         if right_clear < margin:
-            repulsion -= self._wall_repulsion_gain * ((margin - right_clear) / margin)
+            frac = (margin - right_clear) / margin
+            repulsion -= self._wall_repulsion_gain * (frac * frac)
 
         # Normalized lateral offset in [-1, 1] combining target x and wall repulsion.
         norm_half_w = max(18.0, min(36.0, max_dist * 1.15))
@@ -239,15 +242,26 @@ class DrivableCorridorAnalyzer:
         # Heading error in radians matches LaneGeometry convention (+ right, - left).
         heading_error_rad = float(best_theta_rad)
 
-        # Early slowdown & turn-ahead cue derived directly from d_forward_ratio!
+        # Early slowdown & turn-in from BOTH forward wall clearance AND upper-third
+        # corridor bend (detects rounded hairpins ~0.5s before hitting the outer wall).
         slowdown_strength = float(
             np.clip((0.78 - d_forward_ratio) / (0.78 - 0.28), 0.0, 1.0)
         )
-        if slowdown_strength >= 0.20:
-            ta_dir = float(np.clip(best_theta_rad / 0.85, -1.0, 1.0))
-            if abs(best_theta_rad) < 0.14:
-                ta_dir = 0.0
-            ta_strength = slowdown_strength
+        bend_dir, bend_strength = self._compute_upper_corridor_bend(
+            corridor_s, score_map
+        )
+        combined_strength = max(slowdown_strength, bend_strength)
+        if combined_strength >= 0.20:
+            if bend_strength > slowdown_strength and abs(bend_dir) >= 0.20:
+                ta_dir = float(np.clip(0.75 * bend_dir, -1.0, 1.0))
+                # Gently pre-bias heading toward the upcoming hairpin bend.
+                if abs(heading_error_rad) < 0.22:
+                    heading_error_rad = float(heading_error_rad + 0.28 * bend_dir * bend_strength)
+            else:
+                ta_dir = float(np.clip(best_theta_rad / 0.85, -1.0, 1.0))
+                if abs(best_theta_rad) < 0.14:
+                    ta_dir = 0.0
+            ta_strength = combined_strength
         else:
             ta_dir = 0.0
             ta_strength = 0.0
@@ -645,17 +659,59 @@ class DrivableCorridorAnalyzer:
         seed_x: int,
         seed_y: int,
     ) -> float:
-        """Measure unobstructed straight-ahead distance ratio in ``[0.0, 1.0]``."""
+        """Measure unobstructed straight-ahead distance ratio in ``[0.0, 1.0]``.
+
+        Uses a car-width forward corridor strip (``seed_x +- 9`` at 120p) so an
+        outer hairpin wall curving in from either front corner triggers early braking.
+        """
         w = corridor_s.shape[1]
-        x0 = max(0, seed_x - 4)
-        x1 = min(w, seed_x + 5)
+        x0 = max(0, seed_x - 9)
+        x1 = min(w, seed_x + 10)
         y_hit = 0
+        min_free = max(1, int(math.ceil(0.75 * float(x1 - x0))))
         for y in range(seed_y, -1, -1):
             strip = corridor_s[y, x0:x1]
-            if int(np.count_nonzero(strip)) < max(1, strip.size // 2) or dist_s[y, seed_x] < 4.0:
+            if int(np.count_nonzero(strip)) < min_free or dist_s[y, seed_x] < 4.5:
                 y_hit = y
                 break
         return float(max(0, seed_y - y_hit)) / float(max(1, seed_y))
+
+    @staticmethod
+    def _compute_upper_corridor_bend(
+        corridor_s: np.ndarray, score_map: np.ndarray
+    ) -> tuple[float, float]:
+        """Detect upcoming hairpin bend by comparing upper (y=5..45) vs lower (y=70..110) corridor center.
+
+        Returns:
+            ``(bend_direction, bend_strength)`` with direction in ``[-1, 1]``
+            (negative = bends left ahead, positive = bends right ahead) and
+            strength in ``[0, 1]``.
+        """
+        h, w = corridor_s.shape
+        u0, u1 = max(0, int(round(0.04 * h))), max(1, int(round(0.38 * h)))
+        l0, l1 = max(0, int(round(0.58 * h))), min(h, int(round(0.92 * h)))
+        upper_corr = corridor_s[u0:u1, :] > 0
+        lower_corr = corridor_s[l0:l1, :] > 0
+        if int(np.count_nonzero(upper_corr)) < 60 or int(np.count_nonzero(lower_corr)) < 100:
+            return (0.0, 0.0)
+
+        xs = np.arange(w, dtype=np.float64)[None, :]
+        u_w = score_map[u0:u1, :] * upper_corr
+        l_w = score_map[l0:l1, :] * lower_corr
+        u_sum = float(np.sum(u_w))
+        l_sum = float(np.sum(l_w))
+        if u_sum <= 1e-6 or l_sum <= 1e-6:
+            return (0.0, 0.0)
+
+        upper_cx = float(np.sum(u_w * xs)) / u_sum
+        lower_cx = float(np.sum(l_w * xs)) / l_sum
+        bend_dx = upper_cx - lower_cx
+        abs_bend = abs(bend_dx)
+        if abs_bend < 10.0:
+            return (0.0, 0.0)
+        strength = float(np.clip((abs_bend - 10.0) / (22.0 - 10.0), 0.0, 1.0))
+        direction = float(np.clip(bend_dx / 22.0, -1.0, 1.0))
+        return (direction, strength)
 
     @staticmethod
     def _compute_side_clearances(

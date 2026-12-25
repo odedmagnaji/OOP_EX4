@@ -705,13 +705,13 @@ class TestPurePursuitController:
             confidence=0.0,
             surface_on_mat=True,
         )
-        # On-mat lost frames coast up to 13 frames at 15% speed.
-        for idx in range(1, 14):
+        # On-mat lost frames coast up to 3 frames at 15% speed (short to prevent floor overshoot).
+        for idx in range(1, 4):
             c = live_pid.compute_command(lost_on_mat, frame_index=idx, timestamp_sec=idx * 0.04)
             assert c.wheel == pytest.approx(cmd_turn.wheel)
             assert c.speed == pytest.approx(15.0)
         stopped_after_budget = live_pid.compute_command(
-            lost_on_mat, frame_index=14, timestamp_sec=14 * 0.04
+            lost_on_mat, frame_index=4, timestamp_sec=4 * 0.04
         )
         assert stopped_after_budget.speed == pytest.approx(0.0)
 

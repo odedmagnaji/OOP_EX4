@@ -1296,3 +1296,108 @@ class TestRaceEngineEndToEnd:
         assert rec.recorded_frames == 1
         assert rec.original_video_path.is_file()
         assert rec.telemetry_csv_path.is_file()
+
+    def test_race_engine_uses_event_driven_wait_for_frame_and_records_control_latency(
+        self,
+    ) -> None:
+        """RaceEngine must wake via source.wait_for_frame() and record UDP control latency before render."""
+        import threading as _threading
+        import time as _time
+        from src.core.interfaces import FrameRenderer
+        from src.core.models import LaneGeometry
+
+        class _EventLiveSrc(FrameSource):
+            def __init__(self) -> None:
+                self._lock = _threading.Lock()
+                self._ev = _threading.Event()
+                self._latest: FramePacket | None = None
+                self._done = False
+                self.wait_calls = 0
+                self._img = np.full((48, 64, 3), 200, dtype=np.uint8)
+                self._t = _threading.Thread(target=self._produce, daemon=True)
+                self._t.start()
+
+            @property
+            def fps(self) -> float:
+                return 25.0
+
+            @property
+            def frame_size(self) -> tuple[int, int]:
+                return (64, 48)
+
+            @property
+            def is_live(self) -> bool:
+                return True
+
+            @property
+            def stream_finished(self) -> bool:
+                return self._done
+
+            def _produce(self) -> None:
+                for i in range(4):
+                    _time.sleep(0.02)
+                    pkt = FramePacket(
+                        image=self._img,
+                        frame_index=i,
+                        timestamp_sec=i / 25.0,
+                        capture_monotonic_sec=_time.monotonic(),
+                    )
+                    with self._lock:
+                        self._latest = pkt
+                        self._ev.set()
+                self._done = True
+                self._ev.set()
+
+            def wait_for_frame(self, timeout_sec: float = 0.05) -> bool:
+                self.wait_calls += 1
+                return self._ev.wait(timeout=timeout_sec)
+
+            def read_frame(self) -> FramePacket | None:
+                with self._lock:
+                    pkt = self._latest
+                    self._latest = None
+                    self._ev.clear()
+                    return pkt
+
+            def reset(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self._done = True
+                self._ev.set()
+
+        class _SlowRender(FrameRenderer):
+            def render(
+                self,
+                frame: FramePacket,
+                lane: LaneGeometry | None,
+                command: ControlCommand,
+            ) -> np.ndarray:
+                _time.sleep(0.015)  # Slow render must NOT inflate control latency!
+                return frame.image.copy()
+
+        class _FastDetector(LaneDetector):
+            def detect(self, frame: FramePacket) -> LaneGeometry:
+                return LaneGeometry(
+                    centerline_points=np.array([[32.0, 47.0], [32.0, 20.0]], dtype=np.float64),
+                    poly_coeffs=np.array([0.0, 0.0, 32.0], dtype=np.float64),
+                    lateral_offset=0.0,
+                    heading_error_rad=0.0,
+                    confidence=0.9,
+                )
+
+        src = _EventLiveSrc()
+        act = NullActuator()
+        eng = RaceEngine(
+            source=src,
+            detector=_FastDetector(),
+            controller=PIDLaneController(),
+            actuator=act,
+            renderer=_SlowRender(),
+        )
+        res = eng.run(reset_source=False)
+        assert res.metrics.total_frames == 4
+        assert src.wait_calls >= 1
+        # Control latency is measured right at apply_command() BEFORE the 15ms render!
+        assert 0.0 <= eng.last_control_latency_ms < 12.0
+

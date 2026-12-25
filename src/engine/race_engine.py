@@ -181,6 +181,12 @@ class RaceEngine:
         self._stop_condition: Callable[[], bool] | None = stop_condition
         self._close_source: bool = close_source
         self._close_actuator: bool = close_actuator
+        self._last_control_latency_ms: float = 0.0
+
+    @property
+    def last_control_latency_ms(self) -> float:
+        """Software latency in ms from frame capture/read to actuator UDP send."""
+        return self._last_control_latency_ms
 
     def run(self, *, reset_source: bool = True) -> RaceSessionResult:
         """Run the autonomous control loop to completion with safe cleanup."""
@@ -230,13 +236,24 @@ class RaceEngine:
                         now = time.monotonic()
                         if live_empty_since is None:
                             live_empty_since = now
-                        elif now - live_empty_since >= self._live_frame_timeout_sec:
-                            break
-                        time.sleep(0.001)
+                        else:
+                            elapsed_empty = now - live_empty_since
+                            if elapsed_empty >= self._live_frame_timeout_sec:
+                                break
+                        wait_fn = getattr(self._source, "wait_for_frame", None)
+                        if callable(wait_fn):
+                            remaining = max(
+                                0.001,
+                                min(0.05, self._live_frame_timeout_sec - (now - live_empty_since)),
+                            )
+                            wait_fn(remaining)
+                        else:
+                            time.sleep(0.001)
                         continue
                     break
                 live_empty_since = None
                 last_frame = original_frame
+                t_frame_start = time.perf_counter()
 
                 if (
                     self._max_frame_age_ms is not None
@@ -272,6 +289,16 @@ class RaceEngine:
                         "Controller command metadata must match its source frame."
                     )
                 self._actuator.apply_command(command)
+                if original_frame.capture_monotonic_sec is not None:
+                    self._last_control_latency_ms = max(
+                        0.0,
+                        (time.monotonic() - original_frame.capture_monotonic_sec) * 1000.0,
+                    )
+                else:
+                    self._last_control_latency_ms = max(
+                        0.0,
+                        (time.perf_counter() - t_frame_start) * 1000.0,
+                    )
                 overlay_frame = (
                     self._renderer.render(original_frame, lane, command)
                     if self._renderer is not None
