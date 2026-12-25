@@ -373,3 +373,38 @@ def test_overlay_renderer_renders_reverse_hud_without_mutating_input() -> None:
     assert np.array_equal(raw, raw_copy)
     assert not np.array_equal(out, raw_copy)
 
+
+def test_live_gentle_recovery_ignores_brief_dropouts_and_issues_slow_short_pulse() -> None:
+    """live_gentle profile ignores 1-5 lost frames, then issues slow (32%) short (0.40s) opposite reverse."""
+    cfg = ReverseRecoveryConfig.live_gentle()
+    assert cfg.lost_debounce_frames == 6
+    assert cfg.reverse_speed == 32.0
+    assert cfg.pulse_duration_sec == 0.40
+
+    inner = _StubController(wheel=90.0, speed=15.0)
+    ctrl = ReverseRecoveryController(inner, config=cfg, enabled=True)
+
+    # Track a right turn first so direction memory remembers RIGHT (wheel=90).
+    for i in range(4):
+        cmd = ctrl.compute_command(_valid_lane(), frame_index=i, timestamp_sec=i * 0.04)
+        assert not cmd.is_reverse
+
+    # First 5 lost frames must NOT trigger reverse recovery (ignores momentary dropouts).
+    for i in range(4, 9):
+        cmd = ctrl.compute_command(_lost_lane(), frame_index=i, timestamp_sec=i * 0.04)
+        assert not cmd.is_reverse
+        assert ctrl.state is RecoveryState.LOST
+
+    # 6th consecutive lost frame triggers slow (32%) opposite-steered (left, wheel=0) reverse pulse.
+    rev = ctrl.compute_command(_lost_lane(), frame_index=9, timestamp_sec=9 * 0.04)
+    assert rev.is_reverse
+    assert rev.wheel == 0.0
+    assert rev.speed == -32.0
+    assert ctrl.state is RecoveryState.RECOVERING
+
+    # After 0.40s pulse duration elapses, pulse ends cleanly with STOP.
+    end_cmd = ctrl.compute_command(_lost_lane(), frame_index=20, timestamp_sec=9 * 0.04 + 0.42)
+    assert not end_cmd.is_reverse
+    assert end_cmd.speed == 0.0
+
+

@@ -187,3 +187,44 @@ def test_dashed_line_anchor_pushes_back_from_empty_white_bristol() -> None:
     assert res.geometry.turn_ahead_direction >= 0.70
     assert res.geometry.turn_ahead_strength == 1.0
 
+
+def test_large_near_field_dash_below_58px_is_never_classified_as_wall() -> None:
+    """A perspective-stretched bottom dash (~42px at 120p, < 58px) must stay free space."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    raw_bin = np.zeros((240, 240), dtype=np.uint8)
+
+    # Full-height solid outer borders at x=50 and x=190.
+    cv2.line(raw_bin, (50, 0), (50, 239), 255, thickness=6)
+    cv2.line(raw_bin, (190, 0), (190, 239), 255, thickness=6)
+    # Large perspective-stretched bottom dash right in front of the bumper:
+    # 84px tall at 240p (= 42px at 120p, < 58px threshold) and 12px wide.
+    cv2.line(raw_bin, (120, 154), (120, 238), 255, thickness=12)
+    cv2.line(bgr, (120, 154), (120, 238), (20, 20, 20), thickness=12)
+    # Smaller upper dash.
+    cv2.line(raw_bin, (120, 40), (120, 72), 255, thickness=6)
+    cv2.line(bgr, (120, 40), (120, 72), (20, 20, 20), thickness=6)
+
+    res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence > 0.75
+    assert res.d_forward_ratio > 0.85
+    assert abs(res.geometry.lateral_offset) < 0.20
+    assert res.geometry.left_points is not None and res.geometry.right_points is not None
+    # Corridor must span the full road [~50..~190], NOT get split into a half-lane by the bottom dash!
+    assert float(np.median(res.geometry.right_points[:, 0] - res.geometry.left_points[:, 0])) > 110.0
+
+
+def test_thin_bristol_sliver_against_off_mat_floor_returns_zero_confidence() -> None:
+    """A thin empty white-bristol sliver directly below dark off-mat floor must return conf=0.0."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    # Dark off-mat floor occupying the top 82% of the BEV (y=0..197),
+    # leaving only a thin empty white-bristol margin at y=198..239 with zero dashes.
+    bgr[:198, :] = (40, 40, 40)
+    raw_bin = np.zeros((240, 240), dtype=np.uint8)
+
+    res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence == 0.0
+    assert res.d_forward_ratio < 0.22
+
+

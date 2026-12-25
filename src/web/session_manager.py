@@ -12,7 +12,11 @@ import time
 import numpy as np
 
 from src.control.pure_pursuit import PurePursuitController
-from src.control.recovery import RecoveryState, ReverseRecoveryController
+from src.control.recovery import (
+    RecoveryState,
+    ReverseRecoveryConfig,
+    ReverseRecoveryController,
+)
 from src.core.exceptions import ConfigurationError, MediaIOError, RCControlError
 from src.core.interfaces import DrivingController, FrameSource, VehicleActuator
 from src.core.models import ControlCommand, FramePacket, LaneGeometry
@@ -655,7 +659,11 @@ class PipelineManager:
                 initial=config.controller,
             )
             recovery: ReverseRecoveryController | None = (
-                ReverseRecoveryController(switchable, enabled=config.reverse_recovery)
+                ReverseRecoveryController(
+                    switchable,
+                    config=ReverseRecoveryConfig.live_gentle(),
+                    enabled=config.reverse_recovery,
+                )
                 if config.mode == "live"
                 else None
             )

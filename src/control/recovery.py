@@ -246,6 +246,25 @@ class ReverseRecoveryConfig:
             max_value=600,
         )
 
+    @classmethod
+    def live_gentle(cls) -> ReverseRecoveryConfig:
+        """Return a gentle, short-pulse live safety-net profile.
+
+        Ignores momentary 1-5 frame dropouts (``lost_debounce_frames=6``), then
+        issues a slow (``32%``), brief (``0.40s``) opposite-steered reverse pulse
+        to pull the nose back inside the corridor without overshooting.
+        """
+        return cls(
+            lost_debounce_frames=6,
+            pulse_duration_sec=0.40,
+            min_pulse_duration_sec=0.20,
+            reverse_speed=32.0,
+            centered_reverse_speed=24.0,
+            reverse_steering_offset=50.0,
+            max_consecutive_pulses=3,
+            reacquire_confirm_frames=2,
+        )
+
 
 class ReverseRecoveryController(DrivingController):
     """``DrivingController`` decorator adding a bounded 3-point-turn reverse recovery.

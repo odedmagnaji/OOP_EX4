@@ -40,26 +40,30 @@ class DrivableCorridorAnalyzer:
         self,
         *,
         grid_size: int = 120,
-        solid_min_span_px: int = 38,
-        solid_min_area_px: int = 130,
+        solid_min_span_px: int = 58,
+        solid_wide_curve_width_px: int = 42,
+        solid_wide_curve_area_px: int = 120,
         wall_margin_px: float = 16.0,
         wall_repulsion_gain: float = 0.55,
         chroma_off_mat_dist: float = 18.0,
         dash_magnet_weight: float = 6.0,
         min_corridor_area_px: int = 220,
         max_row_step_px: int = 8,
+        curve_row_step_px: int = 14,
         max_straight_width_px: int = 76,
     ) -> None:
         """Configure corridor grid size, wall thresholds, and repulsion gains."""
         self._grid: int = int(grid_size)
         self._solid_min_span: int = int(solid_min_span_px)
-        self._solid_min_area: int = int(solid_min_area_px)
+        self._solid_wide_curve_width: int = int(solid_wide_curve_width_px)
+        self._solid_wide_curve_area: int = int(solid_wide_curve_area_px)
         self._wall_margin_px: float = float(wall_margin_px)
         self._wall_repulsion_gain: float = float(wall_repulsion_gain)
         self._chroma_off_mat_dist: float = float(chroma_off_mat_dist)
         self._dash_magnet_weight: float = float(dash_magnet_weight)
         self._min_corridor_area: int = int(min_corridor_area_px)
         self._max_row_step: int = int(max_row_step_px)
+        self._curve_row_step: int = int(curve_row_step_px)
         self._max_straight_width: int = int(max_straight_width_px)
 
         self._close_3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
@@ -188,6 +192,23 @@ class DrivableCorridorAnalyzer:
         d_forward_ratio = self._compute_forward_clearance_ratio(
             corridor_s, dist_s, seed_x, seed_y
         )
+        # Reject thin white-bristol margin slivers squeezed between the outer black
+        # border and the off-mat floor (no dashes inside, d_forward < 0.22): return
+        # Conf=0.0 so turn_coast / reverse recovery pulls back into the track instead
+        # of steering along the bristol margin onto the floor.
+        if (
+            d_forward_ratio < 0.22
+            and corridor_dash_px == 0
+            and self._is_sliver_against_off_mat(corridor_s, off_mat_s)
+        ):
+            return CorridorResult(
+                geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
+                d_forward_ratio=d_forward_ratio,
+                left_clearance_px=0.0,
+                right_clearance_px=0.0,
+                target_bev_xy=None,
+            )
+
         left_clear, right_clear = self._compute_side_clearances(
             corridor_s, seed_x, seed_y
         )
@@ -354,11 +375,16 @@ class DrivableCorridorAnalyzer:
     def _build_wall_and_dash_masks(
         self, bin_s: np.ndarray, off_mat_s: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Separate continuous solid borders (watertight walls) from short dashes."""
-        # Close tiny 1-2px glare pinholes on solid lines without bridging dash gaps.
-        closed_s = cv2.morphologyEx(bin_s, cv2.MORPH_CLOSE, self._close_3)
+        """Separate continuous solid borders (watertight walls) from short dashes.
+
+        Connected-component separation runs directly on ``bin_s`` BEFORE any
+        morphological closing so adjacent dashes are never bridged into a false
+        wall. A component qualifies as a solid wall only if it spans >= 58px,
+        forms a wide curved arc (width >= 42 and area >= 120), or directly
+        touches the off-mat border.
+        """
         num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
-            closed_s, connectivity=8
+            bin_s, connectivity=8
         )
         if num_labels <= 1:
             empty = np.zeros_like(bin_s)
@@ -369,7 +395,24 @@ class DrivableCorridorAnalyzer:
         areas = stats[:, cv2.CC_STAT_AREA]
         max_dim = np.maximum(widths, heights)
 
-        is_solid = (max_dim >= self._solid_min_span) | (areas >= self._solid_min_area)
+        # Dilate off_mat slightly (3x3) to detect borders directly adjacent to the mat edge.
+        off_mat_edge = cv2.dilate(
+            off_mat_s.astype(np.uint8) * 255, self._dilate_3, iterations=1
+        ) > 0
+        touches_off_mat = np.zeros(num_labels, dtype=bool)
+        if np.any(off_mat_edge):
+            edge_labels = np.unique(labels[off_mat_edge])
+            touches_off_mat[edge_labels] = True
+            touches_off_mat[0] = False
+
+        is_solid = (
+            (max_dim >= self._solid_min_span)
+            | (
+                (widths >= self._solid_wide_curve_width)
+                & (areas >= self._solid_wide_curve_area)
+            )
+            | (touches_off_mat & (max_dim >= 20))
+        )
         is_solid[0] = False
 
         # If a central solid line sits symmetrically between two flanking solid
@@ -508,7 +551,7 @@ class DrivableCorridorAnalyzer:
             blocked_ahead = bool(np.any(~free_bool[y_ahead_top:y, cx])) if y > 0 else False
 
             if blocked_ahead:
-                step_cap = 28
+                step_cap = self._curve_row_step
                 new_l = max(run_l, prev_l - step_cap)
                 new_r = min(run_r, prev_r + step_cap)
             else:
@@ -576,6 +619,24 @@ class DrivableCorridorAnalyzer:
         if left_out >= 40 and left_out >= 2 * right_out:
             return -1.0
         return 0.0
+
+    @staticmethod
+    def _is_sliver_against_off_mat(
+        corridor_s: np.ndarray, off_mat_s: np.ndarray
+    ) -> bool:
+        """Return True if the flooded corridor is a thin margin sliver directly below off-mat floor."""
+        ys, xs = np.nonzero(corridor_s > 0)
+        if ys.size == 0:
+            return False
+        top_y = int(np.min(ys))
+        check_lo = max(0, top_y - 12)
+        check_hi = max(check_lo + 1, top_y + 2)
+        x_lo = max(0, int(np.min(xs)))
+        x_hi = min(off_mat_s.shape[1], int(np.max(xs)) + 1)
+        above_band = off_mat_s[check_lo:check_hi, x_lo:x_hi]
+        if above_band.size == 0:
+            return False
+        return float(np.mean(above_band)) >= 0.45
 
     @staticmethod
     def _compute_forward_clearance_ratio(
