@@ -72,6 +72,7 @@ class RaceEngine:
         renderer: FrameRenderer | None = None,
         recorder: TelemetrySink | None = None,
         max_frames: int | None = None,
+        max_duration_sec: float | None = None,
         live_frame_timeout_sec: float = 0.75,
         max_frame_age_ms: float | None = None,
         stop_condition: Callable[[], bool] | None = None,
@@ -131,6 +132,15 @@ class RaceEngine:
             raise ConfigurationError(
                 f"max_frames must be a positive integer or None, got {max_frames}."
             )
+        if max_duration_sec is not None and (
+            isinstance(max_duration_sec, bool)
+            or not isinstance(max_duration_sec, (int, float))
+            or not math.isfinite(float(max_duration_sec))
+            or float(max_duration_sec) <= 0.0
+        ):
+            raise ConfigurationError(
+                f"max_duration_sec must be finite and > 0.0 or None, got {max_duration_sec}."
+            )
         if (
             isinstance(live_frame_timeout_sec, bool)
             or not isinstance(live_frame_timeout_sec, (int, float))
@@ -161,6 +171,9 @@ class RaceEngine:
         self._renderer: FrameRenderer | None = renderer
         self._recorder: TelemetrySink | None = recorder
         self._max_frames: int | None = max_frames
+        self._max_duration_sec: float | None = (
+            float(max_duration_sec) if max_duration_sec is not None else None
+        )
         self._live_frame_timeout_sec: float = float(live_frame_timeout_sec)
         self._max_frame_age_ms: float | None = (
             float(max_frame_age_ms) if max_frame_age_ms is not None else None
@@ -200,6 +213,11 @@ class RaceEngine:
 
             while True:
                 if self._max_frames is not None and total_frames >= self._max_frames:
+                    break
+                if (
+                    self._max_duration_sec is not None
+                    and (time.perf_counter() - wall_start) >= self._max_duration_sec
+                ):
                     break
                 if self._stop_condition is not None and self._stop_condition():
                     break

@@ -45,8 +45,10 @@ class DrivableCorridorAnalyzer:
         wall_margin_px: float = 16.0,
         wall_repulsion_gain: float = 0.55,
         chroma_off_mat_dist: float = 18.0,
-        dash_magnet_weight: float = 4.0,
+        dash_magnet_weight: float = 6.0,
         min_corridor_area_px: int = 220,
+        max_row_step_px: int = 8,
+        max_straight_width_px: int = 76,
     ) -> None:
         """Configure corridor grid size, wall thresholds, and repulsion gains."""
         self._grid: int = int(grid_size)
@@ -57,9 +59,12 @@ class DrivableCorridorAnalyzer:
         self._chroma_off_mat_dist: float = float(chroma_off_mat_dist)
         self._dash_magnet_weight: float = float(dash_magnet_weight)
         self._min_corridor_area: int = int(min_corridor_area_px)
+        self._max_row_step: int = int(max_row_step_px)
+        self._max_straight_width: int = int(max_straight_width_px)
 
         self._close_3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self._close_5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self._close_7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         self._dilate_3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
 
         # Precompute polar ray unit vectors for [-80 deg, +80 deg] in 2-deg steps.
@@ -136,7 +141,7 @@ class DrivableCorridorAnalyzer:
             )
 
         seed_x, seed_y = seed
-        corridor_s = self._flood_fill_corridor(free_u8, seed_x, seed_y)
+        corridor_s = self._expand_monotone_upward_corridor(free_u8, seed_x, seed_y)
         corridor_area = int(np.count_nonzero(corridor_s))
         if corridor_area < self._min_corridor_area:
             return CorridorResult(
@@ -158,11 +163,14 @@ class DrivableCorridorAnalyzer:
                 target_bev_xy=None,
             )
 
-        # Gentle dashed-centerline magnet strictly inside the safe corridor interior.
+        # Dashed-line anchor: gently pull target toward dashes inside the corridor,
+        # and detect empty-bristol drift when dashes lie strictly outside a border wall.
+        corridor_dash_mask = (dash_mask_s > 0) & (corridor_s > 0)
+        corridor_dash_px = int(np.count_nonzero(corridor_dash_mask))
         corridor_dashes = np.where(
-            (dash_mask_s > 0) & (corridor_s > 0), np.float32(1.0), np.float32(0.0)
+            corridor_dash_mask, np.float32(1.0), np.float32(0.0)
         )
-        if float(np.max(corridor_dashes)) > 0.0:
+        if corridor_dash_px > 0:
             dash_field = cv2.GaussianBlur(corridor_dashes, (15, 15), 0)
             dash_max = float(np.max(dash_field))
             if dash_max > 1e-6:
@@ -172,6 +180,10 @@ class DrivableCorridorAnalyzer:
             )
         else:
             score_map = dist_s
+
+        outside_dash_dir = self._detect_outside_dashed_road(
+            corridor_s, dash_mask_s, corridor_dash_px
+        )
 
         d_forward_ratio = self._compute_forward_clearance_ratio(
             corridor_s, dist_s, seed_x, seed_y
@@ -218,6 +230,15 @@ class DrivableCorridorAnalyzer:
         else:
             ta_dir = 0.0
             ta_strength = 0.0
+
+        # Empty-bristol guard: if the flooded region has no dashes inside while a
+        # clear dashed centerline runs immediately outside one border wall, slow to
+        # minimum speed and steer back toward the real track instead of accelerating.
+        if outside_dash_dir != 0.0:
+            lateral_offset = float(np.clip(0.85 * outside_dash_dir, -1.0, 1.0))
+            heading_error_rad = float(0.55 * outside_dash_dir)
+            ta_dir = float(0.85 * outside_dash_dir)
+            ta_strength = 1.0
 
         # Confidence combines corridor area, width clearance, and unobstructed ray depth.
         area_score = min(1.0, float(corridor_area) / 2200.0)
@@ -361,6 +382,10 @@ class DrivableCorridorAnalyzer:
             ordered_ids = solid_ids[order]
             ordered_x = cxs[order]
             for idx in range(1, ordered_ids.size - 1):
+                cid = int(ordered_ids[idx])
+                # Only exclude a thin vertical center divider (never a wide horizontal/U-shaped wall).
+                if widths[cid] > 18 or heights[cid] < 2 * widths[cid]:
+                    continue
                 left_gap = ordered_x[idx] - ordered_x[idx - 1]
                 right_gap = ordered_x[idx + 1] - ordered_x[idx]
                 span = ordered_x[idx + 1] - ordered_x[idx - 1]
@@ -369,7 +394,7 @@ class DrivableCorridorAnalyzer:
                     and 10.0 <= right_gap <= 55.0
                     and abs(left_gap - right_gap) <= 0.30 * span
                 ):
-                    is_solid[ordered_ids[idx]] = False
+                    is_solid[cid] = False
 
         is_dash = (~is_solid) & (areas >= 8)
         is_dash[0] = False
@@ -377,9 +402,9 @@ class DrivableCorridorAnalyzer:
         solid_s = np.where(is_solid[labels], np.uint8(255), np.uint8(0))
         dash_s = np.where(is_dash[labels], np.uint8(255), np.uint8(0))
 
-        # Watertight sealing: close 2-4px pinholes and dilate 1px so diagonal
-        # borders are strictly 4-connected and cannot leak during Flood-Fill.
-        solid_sealed = cv2.morphologyEx(solid_s, cv2.MORPH_CLOSE, self._close_5)
+        # Watertight sealing: close 3-6px glare pinholes with 7x7 closing and
+        # dilate 1px so borders stay strictly 4-connected and sealed.
+        solid_sealed = cv2.morphologyEx(solid_s, cv2.MORPH_CLOSE, self._close_7)
         solid_sealed = cv2.dilate(solid_sealed, self._dilate_3, iterations=1)
 
         # Ensure dark anti-aliased fringes around classified dashes never enter off_mat.
@@ -407,16 +432,150 @@ class DrivableCorridorAnalyzer:
         best_i = int(np.argmin(d2))
         return (int(abs_x[best_i]), int(abs_y[best_i]))
 
-    @staticmethod
-    def _flood_fill_corridor(
-        free_u8: np.ndarray, seed_x: int, seed_y: int
+    def _expand_monotone_upward_corridor(
+        self, free_u8: np.ndarray, seed_x: int, seed_y: int
     ) -> np.ndarray:
-        """Flood-fill 4-connected drivable free space from ``(seed_x, seed_y)``."""
+        """Expand drivable corridor strictly upward row-by-row from ``(seed_x, seed_y)``.
+
+        Because propagation only moves upward (``y`` decreasing), the corridor can
+        never wrap over the top of a solid border and flow back down behind it into
+        the white bristol or parallel loop track. Per-row step and straight-width
+        caps prevent side-bleeding through small border breaks while preserving full
+        sideways expansion when a 90-degree wall blocks straight ahead.
+        """
         h, w = free_u8.shape
-        work = free_u8.copy()
-        ff_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
-        cv2.floodFill(work, ff_mask, (seed_x, seed_y), 128, flags=4)
-        return np.where(work == 128, np.uint8(255), np.uint8(0))
+        corridor = np.zeros((h, w), dtype=np.uint8)
+        free_bool = free_u8 > 0
+
+        def _row_interval_containing(row_b: np.ndarray, x: int) -> tuple[int, int] | None:
+            if not row_b[x]:
+                return None
+            left_zeros = np.flatnonzero(~row_b[:x])
+            l_idx = int(left_zeros[-1]) + 1 if left_zeros.size > 0 else 0
+            right_zeros = np.flatnonzero(~row_b[x:])
+            r_idx = x + int(right_zeros[0]) - 1 if right_zeros.size > 0 else (w - 1)
+            return (l_idx, r_idx)
+
+        def _best_overlapping_run(
+            row_b: np.ndarray, prev_l: int, prev_r: int
+        ) -> tuple[int, int] | None:
+            if not np.any(row_b[prev_l : prev_r + 1]):
+                return None
+            padded = np.concatenate(([False], row_b, [False]))
+            diffs = np.diff(padded.astype(np.int8))
+            starts = np.flatnonzero(diffs == 1)
+            ends = np.flatnonzero(diffs == -1) - 1
+            best_run: tuple[int, int] | None = None
+            best_overlap = -1
+            for s, e in zip(starts, ends):
+                ov = min(int(e), prev_r) - max(int(s), prev_l) + 1
+                if ov > best_overlap:
+                    best_overlap = ov
+                    best_run = (int(s), int(e))
+            return best_run if best_overlap > 0 else None
+
+        init = _row_interval_containing(free_bool[seed_y], seed_x)
+        if init is None:
+            return corridor
+        cur_l, cur_r = init
+        corridor[seed_y, cur_l : cur_r + 1] = 255
+
+        # Fill the few bumper rows below seed_y cleanly without outward expansion.
+        down_l, down_r = cur_l, cur_r
+        for y in range(seed_y + 1, h):
+            run = _best_overlapping_run(free_bool[y], down_l, down_r)
+            if run is None:
+                break
+            down_l = max(run[0], down_l - 4)
+            down_r = min(run[1], down_r + 4)
+            corridor[y, down_l : down_r + 1] = 255
+
+        # March strictly UPWARD (y = seed_y - 1 .. 0).
+        prev_l, prev_r = cur_l, cur_r
+        max_step = self._max_row_step
+        max_straight_w = self._max_straight_width
+        for y in range(seed_y - 1, -1, -1):
+            run = _best_overlapping_run(free_bool[y], prev_l, prev_r)
+            if run is None:
+                # Stopped cleanly at the nearest continuous wall ahead!
+                break
+            run_l, run_r = run
+
+            # Check if a horizontal wall blocks straight ahead within 32 rows
+            # (genuine 90-degree bend), allowing wider sideways turn expansion.
+            cx = (prev_l + prev_r) // 2
+            y_ahead_top = max(0, y - 32)
+            blocked_ahead = bool(np.any(~free_bool[y_ahead_top:y, cx])) if y > 0 else False
+
+            if blocked_ahead:
+                step_cap = 28
+                new_l = max(run_l, prev_l - step_cap)
+                new_r = min(run_r, prev_r + step_cap)
+            else:
+                new_l = max(run_l, prev_l - max_step)
+                new_r = min(run_r, prev_r + max_step)
+                if (new_r - new_l + 1) > max_straight_w:
+                    # Trim whichever side expanded further outward from the previous row.
+                    left_exp = max(0, prev_l - new_l)
+                    right_exp = max(0, new_r - prev_r)
+                    excess = (new_r - new_l + 1) - max_straight_w
+                    if left_exp > right_exp:
+                        trim_l = min(left_exp, excess)
+                        new_l += trim_l
+                        excess -= trim_l
+                        if excess > 0:
+                            new_r = max(new_l, new_r - excess)
+                    elif right_exp > left_exp:
+                        trim_r = min(right_exp, excess)
+                        new_r -= trim_r
+                        excess -= trim_r
+                        if excess > 0:
+                            new_l = min(new_r, new_l + excess)
+                    else:
+                        half_ex = excess // 2
+                        new_l += half_ex
+                        new_r -= excess - half_ex
+
+            if new_r < new_l:
+                break
+            corridor[y, new_l : new_r + 1] = 255
+            prev_l, prev_r = new_l, new_r
+
+        return corridor
+
+    @staticmethod
+    def _detect_outside_dashed_road(
+        corridor_s: np.ndarray,
+        dash_mask_s: np.ndarray,
+        corridor_dash_px: int,
+    ) -> float:
+        """Return ``+1.0``/``-1.0`` if corridor is empty bristol next to a dashed road, else ``0.0``."""
+        if corridor_dash_px >= 15:
+            return 0.0
+        h, w = corridor_s.shape
+        # Check active lower-mid rows where dashes are clearest.
+        left_out = 0
+        right_out = 0
+        band_w = 48
+        for y in range(h - 4, max(0, h // 4), -2):
+            xs = np.flatnonzero(corridor_s[y] > 0)
+            if xs.size < 6:
+                continue
+            cl, cr = int(xs[0]), int(xs[-1])
+            l0 = max(0, cl - band_w)
+            if cl > l0:
+                left_out += int(np.count_nonzero(dash_mask_s[y, l0:cl]))
+            r1 = min(w, cr + band_w)
+            if r1 > cr + 1:
+                right_out += int(np.count_nonzero(dash_mask_s[y, cr + 1 : r1]))
+        # Scale by 2 because we stepped by 2 rows.
+        left_out *= 2
+        right_out *= 2
+        if right_out >= 40 and right_out >= 2 * left_out:
+            return 1.0
+        if left_out >= 40 and left_out >= 2 * right_out:
+            return -1.0
+        return 0.0
 
     @staticmethod
     def _compute_forward_clearance_ratio(

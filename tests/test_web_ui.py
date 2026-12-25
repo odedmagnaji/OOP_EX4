@@ -593,3 +593,64 @@ def test_estop_cleanly_exits_preview(tmp_path: Path) -> None:
         # Calling /api/drive when STOPPED must return HTTP 400.
         bad_drive = client.post("/api/drive")
         assert bad_drive.status_code == 400
+
+
+def test_60s_drive_timer_does_not_run_in_preview_and_auto_stops_on_drive_limit(
+    tmp_path: Path,
+) -> None:
+    """Default drive limit is 60s; timer stays paused in Preview and auto-stops cleanly on Drive."""
+    from src.web.models import SessionConfig
+
+    assert SessionConfig().max_drive_duration_sec == 60.0
+
+    created_actuators: list[_FakeRCActuator] = []
+
+    def source_factory(_cfg) -> FrameSource:
+        return _FakeFrameSource()
+
+    def actuator_factory(_cfg) -> VehicleActuator:
+        act = _FakeRCActuator(TechFPVCarConfig())
+        created_actuators.append(act)
+        return act
+
+    manager = PipelineManager(
+        outputs_root=tmp_path,
+        live_source_factory=source_factory,
+        live_actuator_factory=actuator_factory,
+    )
+    try:
+        # Start in Preview with a short 0.35s drive duration limit.
+        st = manager.start(
+            SessionConfig(
+                mode="live",
+                start_in_preview=True,
+                record=True,
+                max_drive_duration_sec=0.35,
+            )
+        )
+        assert st.state == "PREVIEW"
+        assert st.max_drive_duration_sec == 0.35
+        # Wait longer than 0.35s in Preview -> must stay in PREVIEW (timer NOT running).
+        time.sleep(0.50)
+        st_preview = manager.get_status()
+        assert st_preview.state == "PREVIEW"
+        assert st_preview.drive_elapsed_sec == 0.0
+
+        # Arm Drive -> timer starts now and auto-stops cleanly at ~0.35s.
+        st_drive = manager.drive()
+        assert st_drive.state == "RUNNING"
+        assert st_drive.motors_armed is True
+
+        assert _wait_until(
+            lambda: manager.get_status().state == "STOPPED",
+            timeout_sec=3.0,
+        )
+        st_done = manager.get_status()
+        assert st_done.state == "STOPPED"
+        assert st_done.motors_armed is False
+        assert st_done.stop_reason.startswith("time_limit_")
+        assert len(created_actuators) == 1
+        assert created_actuators[0].emergency_stop_count >= 1
+    finally:
+        manager.stop()
+

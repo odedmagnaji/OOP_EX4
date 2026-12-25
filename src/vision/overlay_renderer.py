@@ -67,6 +67,8 @@ class FPVOverlayRenderer(FrameRenderer):
         self._live_age_ms: float | None = None
         self._live_fps: float | None = None
         self._live_calibrated: bool = False
+        self._live_drive_elapsed_sec: float | None = None
+        self._live_drive_limit_sec: float | None = None
 
     def set_live_metrics(
         self,
@@ -75,12 +77,20 @@ class FPVOverlayRenderer(FrameRenderer):
         age_ms: float | None = None,
         fps: float | None = None,
         calibrated: bool = False,
+        drive_elapsed_sec: float | None = None,
+        drive_limit_sec: float | None = None,
     ) -> None:
-        """Update optional live timing and calibration metrics rendered on the HUD."""
+        """Update optional live timing, calibration, and race-timer metrics rendered on the HUD."""
         self._live_loop_ms = float(loop_ms) if loop_ms is not None else None
         self._live_age_ms = float(age_ms) if age_ms is not None else None
         self._live_fps = float(fps) if fps is not None else None
         self._live_calibrated = bool(calibrated)
+        self._live_drive_elapsed_sec = (
+            float(drive_elapsed_sec) if drive_elapsed_sec is not None else None
+        )
+        self._live_drive_limit_sec = (
+            float(drive_limit_sec) if drive_limit_sec is not None else None
+        )
 
     def render(
         self,
@@ -141,6 +151,8 @@ class FPVOverlayRenderer(FrameRenderer):
             age_ms=self._live_age_ms,
             fps=self._live_fps,
             calibrated=self._live_calibrated,
+            drive_elapsed_sec=self._live_drive_elapsed_sec,
+            drive_limit_sec=self._live_drive_limit_sec,
         )
         return canvas
 
@@ -154,6 +166,8 @@ class FPVOverlayRenderer(FrameRenderer):
         age_ms: float | None = None,
         fps: float | None = None,
         calibrated: bool = False,
+        drive_elapsed_sec: float | None = None,
+        drive_limit_sec: float | None = None,
     ) -> None:
         """Draw a legible top-left telemetry HUD with Wheel, Speed, and optional timing."""
         wheel_text = f"Wheel: {command.wheel:.1f}%"
@@ -178,6 +192,9 @@ class FPVOverlayRenderer(FrameRenderer):
             if calibrated:
                 parts.append("Calibrated")
             lines.append(" ".join(parts))
+        if drive_elapsed_sec is not None and drive_limit_sec is not None:
+            remaining = max(0.0, drive_limit_sec - drive_elapsed_sec)
+            lines.append(f"Time: {drive_elapsed_sec:04.1f}s / {drive_limit_sec:.0f}s (T-{remaining:04.1f}s)")
 
         box_w = min(canvas.shape[1] - 8, 360 if calibrated else (285 if len(lines) >= 4 else 250))
         box_h = min(canvas.shape[0] - 8, 16 + 22 * len(lines))

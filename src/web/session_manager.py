@@ -123,6 +123,8 @@ class PipelineManager:
         self._config: SessionConfig = SessionConfig()
         self._state: SessionState = "IDLE"
         self._motors_armed: bool = False
+        self._drive_started_mono: float | None = None
+        self._drive_elapsed_sec: float = 0.0
         self._error_message: str | None = None
         self._stop_reason: str = ""
         self._recording_dir: str | None = None
@@ -175,6 +177,11 @@ class PipelineManager:
                     else 0.0
                 )
             )
+            drive_elapsed = (
+                max(0.0, time.monotonic() - self._drive_started_mono)
+                if self._drive_started_mono is not None and self._state == "RUNNING"
+                else self._drive_elapsed_sec
+            )
             return SessionStatus(
                 state=self._state,
                 motors_armed=self._motors_armed,
@@ -203,6 +210,8 @@ class PipelineManager:
                 error_message=self._error_message,
                 stop_reason=self._stop_reason,
                 recording_dir=self._recording_dir,
+                drive_elapsed_sec=drive_elapsed,
+                max_drive_duration_sec=self._config.max_drive_duration_sec,
             )
 
     def _encode_latest_jpeg_unlocked(self, seq: int, overlay: np.ndarray | None) -> bytes | None:
@@ -259,6 +268,7 @@ class PipelineManager:
                 rtsp_url=config.rtsp_url,
                 pace_realtime=config.pace_realtime,
                 start_in_preview=config.start_in_preview,
+                max_drive_duration_sec=config.max_drive_duration_sec,
             )
 
         self.stop()
@@ -268,6 +278,8 @@ class PipelineManager:
             self._config = config
             self._state = initial_state
             self._motors_armed = not config.start_in_preview
+            self._drive_started_mono = None if config.start_in_preview else time.monotonic()
+            self._drive_elapsed_sec = 0.0
             self._error_message = None
             self._stop_reason = ""
             self._recording_dir = None
@@ -314,6 +326,8 @@ class PipelineManager:
                 )
             self._state = "RUNNING"
             self._motors_armed = True
+            self._drive_started_mono = time.monotonic()
+            self._drive_elapsed_sec = 0.0
             self._recovery_state = RecoveryState.TRACKING.value
             self._recovery_pulses = 0
             armable_ctrl = self._active_armable_controller
@@ -345,6 +359,11 @@ class PipelineManager:
                 )
             self._state = "PREVIEW"
             self._motors_armed = False
+            if self._drive_started_mono is not None:
+                self._drive_elapsed_sec = max(
+                    0.0, time.monotonic() - self._drive_started_mono
+                )
+            self._drive_started_mono = None
             self._speed = 0.0
             self._wheel = 50.0
             self._recovery_state = RecoveryState.TRACKING.value
@@ -481,6 +500,7 @@ class PipelineManager:
                 rtsp_url=cfg.rtsp_url,
                 pace_realtime=cfg.pace_realtime,
                 start_in_preview=cfg.start_in_preview,
+                max_drive_duration_sec=cfg.max_drive_duration_sec,
             )
             self._config = updated
             armed_now = self._motors_armed
@@ -683,6 +703,27 @@ class PipelineManager:
                 self._active_base_renderer = base_renderer
                 self._active_detector = detector
 
+            def _stop_or_timeout() -> bool:
+                if self._stop_event.is_set():
+                    return True
+                with self._lock:
+                    limit = self._config.max_drive_duration_sec
+                    started = self._drive_started_mono
+                    running = self._state == "RUNNING" and self._motors_armed
+                    if running and limit is not None and started is not None:
+                        elapsed = time.monotonic() - started
+                        if elapsed >= limit:
+                            self._drive_elapsed_sec = elapsed
+                            if not self._stop_reason:
+                                self._stop_reason = (
+                                    "time_limit_60s"
+                                    if math.isclose(limit, 60.0, abs_tol=1e-3)
+                                    else f"time_limit_{limit:.1f}s"
+                                )
+                            self._stop_event.set()
+                            return True
+                return False
+
             engine = RaceEngine(
                 source=source,
                 detector=detector,
@@ -692,7 +733,7 @@ class PipelineManager:
                 recorder=recorder,
                 live_frame_timeout_sec=0.75,
                 max_frame_age_ms=_LIVE_MAX_FRAME_AGE_MS if config.mode == "live" else None,
-                stop_condition=self._stop_event.is_set,
+                stop_condition=_stop_or_timeout,
                 close_source=True,
                 close_actuator=True,
             )
@@ -824,11 +865,18 @@ class PipelineManager:
 
             set_metrics = getattr(self._active_base_renderer, "set_live_metrics", None)
             if callable(set_metrics) and self._config.mode == "live":
+                drive_elapsed_now = (
+                    max(0.0, now - self._drive_started_mono)
+                    if self._drive_started_mono is not None and self._state == "RUNNING"
+                    else None
+                )
                 set_metrics(
                     loop_ms=self._loop_ms,
                     age_ms=self._frame_age_ms,
                     fps=self._fps,
                     calibrated=calibrated,
+                    drive_elapsed_sec=drive_elapsed_now,
+                    drive_limit_sec=self._config.max_drive_duration_sec,
                 )
 
             self._latest_overlay = overlay

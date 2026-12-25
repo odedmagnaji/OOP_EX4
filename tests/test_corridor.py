@@ -125,3 +125,65 @@ def test_corridor_dashes_not_walls_speed_and_corridor_overlay() -> None:
     assert np.array_equal(img, orig)
     assert np.count_nonzero(np.all(overlay == renderer.YELLOW_BGR, axis=2)) > 10
     assert np.count_nonzero(np.all(overlay == (0, 210, 80), axis=2)) > 10
+
+
+def test_monotone_upward_corridor_cannot_wrap_over_top_of_border_into_white_bristol() -> None:
+    """When a solid border ends near the top of BEV, the corridor must never wrap back down behind it."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    raw_bin = np.zeros((240, 240), dtype=np.uint8)
+
+    # Left solid border at x=60 (full height), right solid border at x=160 stopping at y=36
+    # (leaving a 36px top opening into the bright white bristol x=165..239).
+    cv2.line(raw_bin, (60, 0), (60, 239), 255, thickness=6)
+    cv2.line(raw_bin, (160, 36), (160, 239), 255, thickness=6)
+
+    res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence > 0.65
+    assert res.geometry.right_points is not None
+    # Below y=40, the right corridor edge must stay bounded by the solid right border (~160),
+    # never wrapping over the top and flooding back down into x > 180.
+    lower_right = res.geometry.right_points[res.geometry.right_points[:, 1] >= 60.0]
+    assert lower_right.shape[0] >= 5
+    assert float(np.max(lower_right[:, 0])) <= 170.0
+
+
+def test_corridor_stops_at_nearest_wall_and_blocks_far_parallel_loop() -> None:
+    """Corridor must stop at the nearest continuous wall and never jump to a far return track."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    raw_bin = np.zeros((240, 240), dtype=np.uint8)
+
+    # Near track bounded left (x=60), right (x=180), and closed across the front at y=110.
+    cv2.line(raw_bin, (60, 110), (60, 239), 255, thickness=6)
+    cv2.line(raw_bin, (180, 110), (180, 239), 255, thickness=6)
+    cv2.line(raw_bin, (60, 110), (180, 110), 255, thickness=6)
+    # Far parallel return track sitting above the wall (y=0..90).
+    cv2.line(raw_bin, (20, 0), (20, 90), 255, thickness=6)
+    cv2.line(raw_bin, (220, 0), (220, 90), 255, thickness=6)
+
+    res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.left_points is not None
+    # Every corridor point must remain on the near side of the y=110 wall.
+    assert float(np.min(res.geometry.left_points[:, 1])) >= 100.0
+
+
+def test_dashed_line_anchor_pushes_back_from_empty_white_bristol() -> None:
+    """Empty white bristol adjacent to a dashed road across a border must steer back at min speed."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    raw_bin = np.zeros((240, 240), dtype=np.uint8)
+
+    # Car is at x=120 inside an empty white bristol strip [10..150] (zero dashes inside),
+    # while a solid border at x=154 separates it from the real road with dashes at x=196.
+    cv2.line(raw_bin, (10, 0), (10, 239), 255, thickness=6)
+    cv2.line(raw_bin, (154, 0), (154, 239), 255, thickness=6)
+    for y0 in (20, 70, 120, 170, 210):
+        cv2.line(raw_bin, (196, y0), (196, min(239, y0 + 20)), 255, thickness=6)
+
+    res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.lateral_offset >= 0.70
+    assert res.geometry.heading_error_rad >= 0.40
+    assert res.geometry.turn_ahead_direction >= 0.70
+    assert res.geometry.turn_ahead_strength == 1.0
+

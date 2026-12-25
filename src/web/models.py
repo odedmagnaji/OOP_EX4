@@ -62,6 +62,7 @@ class SessionConfig:
     rtsp_url: str = DEFAULT_RTSP_URL
     pace_realtime: bool = True
     start_in_preview: bool = False
+    max_drive_duration_sec: float | None = 60.0
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -116,6 +117,19 @@ class SessionConfig:
             raise ConfigurationError("pace_realtime must be a bool.")
         if not isinstance(self.start_in_preview, bool):
             raise ConfigurationError("start_in_preview must be a bool.")
+        if self.max_drive_duration_sec is not None:
+            if (
+                isinstance(self.max_drive_duration_sec, bool)
+                or not isinstance(self.max_drive_duration_sec, (int, float))
+                or float(self.max_drive_duration_sec) <= 0.0
+            ):
+                raise ConfigurationError(
+                    "max_drive_duration_sec must be > 0.0 or None, "
+                    f"got {self.max_drive_duration_sec}."
+                )
+            object.__setattr__(
+                self, "max_drive_duration_sec", float(self.max_drive_duration_sec)
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +163,8 @@ class SessionStatus:
     error_message: str | None = None
     stop_reason: str = ""
     recording_dir: str | None = None
+    drive_elapsed_sec: float = 0.0
+    max_drive_duration_sec: float | None = 60.0
 
     def to_dict(self) -> dict[str, str | int | float | bool | None]:
         """Serialize status into a JSON-compatible dictionary."""
@@ -180,6 +196,8 @@ class SessionStatus:
             "error_message": self.error_message,
             "stop_reason": self.stop_reason,
             "recording_dir": self.recording_dir,
+            "drive_elapsed_sec": round(self.drive_elapsed_sec, 2),
+            "max_drive_duration_sec": self.max_drive_duration_sec,
         }
 
 
