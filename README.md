@@ -1,63 +1,136 @@
 # Ex4: The Amazing Race — Real-Time Autonomous Control of Mini RC Cars
 
 ## Problem Definition
-Given a real-time First-Person View (FPV) video stream from a mini RC car, design and implement an end-to-end autonomous driving framework capable of completing as many racing laps as possible within **1 minute** without leaving the lane (with a minimal pass threshold of at least **1 full loop under 1 minute**).
+Given a real-time First-Person View (FPV) video stream from a mini RC car, design and implement an end-to-end autonomous driving framework capable of completing as many racing laps as possible within **1 minute** without leaving the lane (minimum pass criterion: **at least 1 full loop under 1 minute**).
 
-The system operates **without a human in the loop**: the computer processes incoming video frames, computes the lane centerline, generates steering (`wheel`) and throttle (`speed`) commands in real time, renders diagnostic overlays, records telemetry, and exposes a simple **KISS** smartphone-friendly web interface.
+The system operates **without a human in the loop**: the computer processes incoming FPV frames in real time, computes the drivable corridor and lane centerline, generates bounded steering (`wheel`) and throttle (`speed`) commands, renders a diagnostic overlay, records full race artifacts, and exposes a **KISS** smartphone-friendly web interface.
 
-## Project Scope
-1. **Real-Time FPV Lane Detection & Overlay**
-   - Compute the lane centerline from FPV video frames in real time using vectorized NumPy/OpenCV operations.
-   - Render a visual overlay marking the detected centerline (in yellow) and required controls:
-     - `Wheel` (`0%`–`100%`, where `50%` is straight forward, `>50%` turns right, `<50%` turns left).
-     - `Speed` (`0%`–`100%`, forward only — no reverse required).
-2. **Physics & Visual FPV Simulation**
-   - A built-in vectorized FPV simulator matching the physical RC car camera perspective, field of view, Ackermann/bicycle kinematics, and indoor mat track appearance.
-   - Shares the exact same `FrameSource` and `VehicleActuator` interfaces as the physical car and recorded video pipeline.
-3. **Autonomous Control Loop & Benchmarking**
-   - Closed-loop controllers (`PIDSteeringController`, `PurePursuitController`) with curvature-adaptive speed control.
-   - Benchmarking suite measuring lap count, lap time, lane-keeping accuracy, and frame processing FPS.
-4. **Race Recording & Telemetry**
-   - Automatic recording of:
-     - Original FPV video
-     - Overlay video (centerline + Wheel/Speed HUD)
-     - Telemetry CSV (`<time, frame, wheel, speed>`) at the original video frame rate.
-5. **KISS Smartphone Web App**
-   - Lightweight FastAPI web application usable from any student's smartphone browser to start/stop autonomous driving, monitor live overlay video, trigger emergency stop, and download race recordings.
+---
+
+## Project Scope & Architecture
+1. **Real-Time FPV Perception & Overlay (`src/vision/`, `src/geom/`)**
+   - Vectorized NumPy/OpenCV perspective warp (Bird's-Eye View) and `dark_on_light` / `light_on_dark` lane segmentation.
+   - **Live 2D Drivable Corridor (`DrivableCorridorAnalyzer`)**: operates on a `120×120` BEV grid (`~8–10 ms/frame` end-to-end) using a watertight solid-wall mask, Monotone Upward corridor expansion, Distance Transform, dashed-line centering magnet, blue/purple headlight LED glare filtering, quadratic wall repulsion, Out-In-Out wide hairpin entry, and mid-hairpin Turn Commitment (anti-flip).
+   - **Visual Overlay (`FPVOverlayRenderer`)**: draws the yellow centerline, corridor edges/target (live mode), `Wheel` (`0%–100%`, `50%` straight, `>50%` right, `<50%` left), `Speed` (`0%–100%`), FPS/latency HUD, and a **60-second Drive countdown timer**.
+2. **Physics & Visual FPV Simulation (`src/sim/`)**
+   - Vectorized FPV simulator (`FPVCameraRenderer`, `FPVSimulator`, `RaceTrackMap`) modeled after the physical TechFPV car (`4.4 cm` wheelbase, `19°` max steering, `R_min ≈ 13 cm`) and indoor lab mat tracks (`lab_pink`, `lab_white_1`, `lab_white_2`).
+   - Implements the exact same `FrameSource` and `VehicleActuator` interfaces as recorded video replay and the physical RC car.
+3. **Autonomous Control & Safety (`src/control/`, `src/engine/`)**
+   - Closed-loop `PIDLaneController` and `PurePursuitController` with curvature/turn-ahead adaptive braking and optional gentle `ReverseRecoveryController` (live opt-in).
+   - Automatic **60-second race timer** starting on `Drive` (paused during `Preview`) with clean emergency stop (`wheel=50%, speed=0%`) and recording finalization.
+4. **Race Recording & Telemetry (`src/io/recorder.py`)**
+   - Every recorded run automatically saves:
+     - `original.mp4` — raw FPV video at the original frame rate
+     - `overlay.mp4` — annotated video with yellow centerline + `Wheel`/`Speed` HUD
+     - `telemetry.csv` — per-frame `<time, frame, wheel, speed>` (+ diagnostics) at the original frame rate
+5. **KISS Smartphone Web App (`src/web/`, `scripts/run_web_ui.py`)**
+   - Lightweight FastAPI web interface usable from a laptop or smartphone browser to run Simulation, Video Replay, or Live RC (`Preview` with automatic surface calibration -> `Drive` -> `E-STOP`), inspect the live MJPEG overlay, and download recorded race clips.
+
+---
 
 ## Repository Structure
 ```text
 OOP_EX4/
 ├── docs/
-│   ├── I2SE_Exe4.docx.pdf       # Assignment specification
-│   ├── SRS.md                   # Software Requirements Specification
-│   └── simulation_review.md     # Technical review of FPV simulations
+│   ├── I2SE_Exe4.docx.pdf         # Assignment specification
+│   ├── SRS.md                     # Software Requirements Specification
+│   ├── simulation_review.md       # Technical review of FPV simulators
+│   └── video_recording.md         # Video recording & codec compatibility notes
+├── scripts/
+│   ├── run_web_ui.py              # Launch the KISS FastAPI/Uvicorn web app
+│   ├── benchmark_controllers.py   # PID vs Pure Pursuit latency benchmark
+│   └── probe_rc_car.py            # TechFPV hardware UDP/RTSP probe utility
 ├── src/
-│   ├── core/                    # Domain dataclasses, ABC interfaces, custom exceptions
-│   ├── geom/                    # Perspective transforms (BEV), lane math, vehicle kinematics
-│   ├── vision/                  # Vectorized lane detector and HUD overlay renderer
-│   ├── control/                 # PID / Pure Pursuit controllers and benchmark runner
-│   ├── sim/                     # Vectorized FPV track & camera simulator
-│   ├── io/                      # Video file/stream I/O, CSV logger, physical RC bridge
-│   ├── engine/                  # AutonomousRaceEngine orchestrating the control loop
-│   └── app/                     # FastAPI server & KISS mobile web UI
-├── tests/                       # pytest unit & integration tests per module
+│   ├── core/                      # Domain models, ABC interfaces, custom exceptions
+│   ├── geom/                      # Perspective BEV transform, lane math, bicycle kinematics
+│   ├── vision/                    # Preprocessor, lane detector, 2D corridor, HUD renderer
+│   ├── control/                   # PID, Pure Pursuit, and optional reverse recovery
+│   ├── sim/                       # Vectorized FPV track/camera simulator & lab presets
+│   ├── io/                        # Low-latency RTSP/video source, TechFPV UDP (40 Hz), recorder
+│   ├── engine/                    # AutonomousRaceEngine real-time control loop
+│   └── web/                       # FastAPI server, session manager, mobile web UI
+├── tests/                         # 346 automated pytest unit & integration tests
 ├── pyproject.toml
 └── README.md
 ```
 
-## Setup (`.venv`)
+---
+
+## Quick Start (KISS)
+
+### 1. Setup Environment
 ```powershell
 # Activate the virtual environment
 .\.venv\Scripts\Activate.ps1
 
-# Install dependencies (if not already installed)
+# Install package and dev dependencies
 pip install -e ".[dev]"
 ```
 
-## Verification
-Run the test suite with `pytest`:
+### 2. Launch the Web UI (Laptop or Smartphone)
 ```powershell
-pytest
+# Local laptop access (http://127.0.0.1:8000)
+python scripts/run_web_ui.py
+
+# Smartphone access on the same Wi-Fi network (open http://<laptop-ip>:8000)
+python scripts/run_web_ui.py --host 0.0.0.0 --port 8000
 ```
-*(Implementation modules are developed incrementally in Stages 1–7.)*
+**How to run a live session in 3 steps:**
+1. Connect the laptop to the RC car Wi-Fi (keep the laptop plugged into **AC power** to avoid CPU throttling).
+2. Select **Live RC** in the web UI and click **Start Preview** (the system auto-calibrates to the mat color in Lab/V space while keeping motors disarmed).
+3. Click **Drive** — the car drives autonomously and auto-stops cleanly at **60.0s**, saving `original.mp4`, `overlay.mp4`, and `telemetry.csv` under `outputs/runs/`. Press **E-STOP** anytime for an immediate halt.
+
+---
+
+## Calibration, Training & Benchmarking
+
+### Calibration Mechanism
+- **Automatic Surface Calibration (Live `Preview`)**: samples the near-field mat surface in HSV Value and CIE Lab color space over initial preview frames, adapting automatically to white or pink tracks and lighting changes.
+- **Hardware Calibration**: UDP steering center/limits (`0x70` neutral, symmetric `±80` byte range), forward/reverse throttle deadzones, and `40 Hz` (`25 ms`) UDP heartbeat in `src/io/rc_car.py`.
+
+### Controller Benchmark (`scripts/benchmark_controllers.py`)
+Compares `PID` and `Pure Pursuit` across all three lab-scale tracks (`lab_pink`, `lab_white_1`, `lab_white_2`, `25s` cap at `20 FPS`) under simulated FIFO command latency (`0 ms`, `150 ms`, `200 ms`):
+
+```powershell
+python scripts/benchmark_controllers.py
+```
+
+| Track | Latency | Controller | Laps (25s cap) | First Lap Time | Mean `|Offset|` | Off-Track Frames |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| `lab_pink` | `0 ms` | PID | 1 | `19.85 s` | `0.312` | 67 / 397 |
+| `lab_pink` | `150 ms` | PID | 1 | `19.55 s` | `0.349` | 85 / 391 |
+| `lab_pink` | `200 ms` | PID | 1 | `19.80 s` | `0.360` | 89 / 396 |
+| `lab_white_1` | `0 ms` | PID | 1 | `16.65 s` | `0.259` | 127 / 333 |
+| `lab_pink` / `white_1` / `white_2` | `150–200 ms` | Pure Pursuit | 0 | — | `0.068–0.077` | **0 / 500** |
+
+*On the standard FPV closed-circuit simulation (`tests/test_sim.py`), both `PID` and `Pure Pursuit` complete a full autonomous lap in **under 60 seconds with 0 off-track frames**.*
+
+*Key takeaway from the latency stress benchmark:* tight `19°` lab hairpins under `150–200 ms` hardware delay cause standard centerline PID to cut/exit borders, which directly motivated our live-mode **2D Drivable Corridor + Early Upper-Bend Braking + Out-In-Out Wide Entry + Turn Commitment (Anti-Flip)** pipeline.
+
+---
+
+## Testing Strategy
+Verification follows a 4-layer automated and empirical testing strategy:
+
+1. **Unit Tests (`tests/`)**: isolated validation of domain models, custom exceptions, perspective geometry, bicycle kinematics, blackhat/glare filtering, 2D corridor mechanics (pinhole leak sealing, monotone upward expansion, dashed-line magnet, turn-commitment anti-flip, wide entry), PID/Pure Pursuit controllers, reverse recovery, and TechFPV UDP packet encoding.
+2. **Simulation & Integration Regression (`test_sim.py`, `test_lab_tracks.py`, `test_web_ui.py`)**: deterministic closed-loop autonomous laps (`< 60s`, zero off-track), 60-second drive timer enforcement, FastAPI Web UI lifecycle, and recording finalization.
+3. **Offline Video Replay**: deterministic frame-by-frame replay of real recorded RC car videos (`original.mp4`) through the exact live pipeline to verify steering/braking decisions and measure per-frame latency before touching hardware.
+4. **Hardware-in-the-Loop Live Track Testing**: iterative real-world runs on lab white/pink tracks and home test tracks with full telemetry/overlay inspection.
+
+Run the full verification suite:
+```powershell
+python -m compileall -q src tests
+pytest -v
+```
+Current status: **346 passed** (zero failures).
+
+---
+
+## Framework Results & Conclusion
+- **Real-Time Laptop Performance**: event-driven, zero-queue FFmpeg RTSP ingestion (`bufsize=0`) paired with the `120×120` 2D corridor analyzer runs at **`~8–10 ms/frame`** (sustaining **`25–31 FPS`** live with **`40 Hz`** UDP command updates).
+- **Hardware & Latency Insights**: end-to-end physical latency is `~168 ms` (p50) / `196 ms` (p95), of which `~85–90%` (`~140–160 ms`) is fixed inside the car's Wi-Fi/H.264 hardware encoder (`1280×720 @ 25 FPS`). Raising the live ROI closer to the true horizon (`roi_top = 0.51`), cutting bottom LED glare (`roi_bottom = 0.90`), braking early on upper-corridor bends, and locking turn commitment directly compensate for this hardware delay and the car's `~13 cm` minimum turning radius.
+- **Simulation Readiness**: full autonomous laps completed under 60 seconds with zero off-track frames and full automated artifact recording (`original.mp4`, `overlay.mp4`, `telemetry.csv`).
+- **Live Lab Race Recordings & Class Demo** *(in progress — to be updated after university lab practice & class demo)*:
+  - White track best 60s run: *TBD (links to `original.mp4`, `overlay.mp4`, `telemetry.csv`)*
+  - Pink track best 60s run: *TBD (links to `original.mp4`, `overlay.mp4`, `telemetry.csv`)*
+  - In-class recorded demo: *TBD*
