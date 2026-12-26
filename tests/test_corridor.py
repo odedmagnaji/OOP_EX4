@@ -267,4 +267,99 @@ def test_quadratic_wall_repulsion_is_quiet_on_straight_and_strong_near_wall() ->
     assert abs(res_mild.geometry.lateral_offset) < 0.30
 
 
+def test_turn_commitment_prevents_mid_hairpin_sign_flip_and_releases_cleanly() -> None:
+    """Mid-hairpin turn lock blocks sudden sign flips and releases on open road or Conf=0."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+
+    # Frame 1: sharp right turn against a close outer wall -> commits right (+1).
+    bin_right = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_right, (60, 110), (60, 239), 255, thickness=6)
+    cv2.line(bin_right, (60, 110), (239, 110), 255, thickness=6)
+    cv2.line(bin_right, (165, 185), (165, 239), 255, thickness=6)
+    cv2.line(bin_right, (165, 185), (239, 185), 255, thickness=6)
+    res1 = analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
+    assert res1.geometry.confidence > 0.3
+    assert res1.geometry.lateral_offset > 0.50
+    assert analyzer._committed_turn_dir == 1.0
+
+    # Frame 2: outer wall still close ahead, but a wide pocket opens to the LEFT
+    # (simulating the entry lane behind the apex in 195604 00:13.5). Must stay right!
+    bin_flip = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_flip, (0, 130), (239, 130), 255, thickness=6)
+    cv2.line(bin_flip, (175, 195), (175, 239), 255, thickness=6)
+    res2 = analyzer.analyze(bin_flip, bgr, valid, dark_floor_gray_max=105.0)
+    assert res2.geometry.confidence > 0.2
+    assert res2.geometry.lateral_offset > 0.50
+    assert res2.geometry.heading_error_rad > 0.30
+    assert analyzer._committed_turn_dir == 1.0
+
+    # Frame 3: straight corridor opens ahead -> turn lock releases cleanly.
+    bin_open = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_open, (64, 0), (64, 239), 255, thickness=6)
+    cv2.line(bin_open, (176, 0), (176, 239), 255, thickness=6)
+    res3 = analyzer.analyze(bin_open, bgr, valid, dark_floor_gray_max=105.0)
+    assert res3.d_forward_ratio >= 0.55
+    assert analyzer._committed_turn_dir == 0.0
+
+    # Frame 4: re-commit right, then lose track (Conf=0.0) -> lock releases for recovery.
+    analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
+    assert analyzer._committed_turn_dir == 1.0
+    dark_bgr = np.full((240, 240, 3), 20, dtype=np.uint8)
+    res_lost = analyzer.analyze(np.zeros((240, 240), dtype=np.uint8), dark_bgr, valid)
+    assert res_lost.geometry.confidence == 0.0
+    assert analyzer._committed_turn_dir == 0.0
+
+
+def test_out_in_out_wide_entry_biases_outside_on_hairpin_approach() -> None:
+    """Approaching a distant sharp right bend (d_forward >= 0.72) slows down and biases outside."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+
+    # Straight lower corridor (x=62..178) curving sharply right in the very top
+    # band so straight-ahead clearance stays >= 0.72 (far approach phase).
+    bin_img = np.zeros((240, 240), dtype=np.uint8)
+    left_pts = np.array(
+        [[62, 239], [62, 95], [90, 55], [148, 28], [220, 12]], dtype=np.int32
+    )
+    right_pts = np.array(
+        [[178, 239], [178, 115], [202, 80], [235, 58]], dtype=np.int32
+    )
+    cv2.polylines(bin_img, [left_pts], False, 255, thickness=6)
+    cv2.polylines(bin_img, [right_pts], False, 255, thickness=6)
+
+    res = analyzer.analyze(bin_img, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence > 0.4
+    assert res.d_forward_ratio >= 0.72
+    assert res.geometry.turn_ahead_strength >= 0.45
+    # Wide entry should avoid steering into the inside right wall too early.
+    assert res.geometry.turn_ahead_direction == 0.0
+    assert res.geometry.lateral_offset < 0.0
+
+
+def test_bottom_blue_purple_led_glare_is_not_classified_as_off_mat_wall() -> None:
+    """Bright blue/purple headlight glare near the bumper must not block the corridor."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    # Add strong blue/purple LED glare right in front of the bumper on the white mat.
+    bgr[165:240, 65:175] = (245, 175, 165)
+
+    bin_img = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_img, (60, 0), (60, 239), 255, thickness=6)
+    cv2.line(bin_img, (180, 0), (180, 239), 255, thickness=6)
+
+    cal_white_lab = np.array([225.0, 128.0, 128.0], dtype=np.float32)
+    res = analyzer.analyze(
+        bin_img,
+        bgr,
+        valid,
+        dark_floor_gray_max=105.0,
+        calibrated_surface_lab=cal_white_lab,
+    )
+    assert res.geometry.confidence > 0.60
+    assert res.d_forward_ratio > 0.70
+    assert res.geometry.surface_on_mat is True
+
+
+
 

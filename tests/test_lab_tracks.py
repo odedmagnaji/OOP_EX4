@@ -161,11 +161,11 @@ class TestDarkOnLightVision:
         image = np.full((frame_height, frame_width, 3), 245, dtype=np.uint8)
         image[:, :260] = (59, 45, 33)
 
-        roi_top = 0.58
-        roi_bottom = 0.95
+        roi_top = 0.51
+        roi_bottom = 0.90
         for lane_fraction in (0.30, 0.50, 0.70):
-            top_left = 0.32 + lane_fraction * (0.68 - 0.32)
-            bottom_left = 0.10 + lane_fraction * (0.90 - 0.10)
+            top_left = 0.34 + lane_fraction * (0.66 - 0.34)
+            bottom_left = 0.12 + lane_fraction * (0.88 - 0.12)
             points = np.array(
                 [
                     [round(top_left * frame_width), round(roi_top * frame_height)],

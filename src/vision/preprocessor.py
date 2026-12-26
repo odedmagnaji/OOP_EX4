@@ -278,10 +278,20 @@ class LaneImagePreprocessor:
             )
             dark_line_contrast = np.maximum(dark_line_h, dark_line_v)
             dark_pixel_support = (s_channel <= self._dark_s_max) | (v_channel <= 85)
+            # Suppress bright blue/purple car-headlight LED glare (H in [95, 160],
+            # high S and V) so headlight reflections never create false dark edges.
+            h_channel = hsv[:, :, 0]
+            led_glare = (
+                (h_channel >= 95)
+                & (h_channel <= 160)
+                & (s_channel >= 75)
+                & (v_channel >= 165)
+            )
             dark_marking = (
                 (dark_line_contrast >= self._local_contrast_min)
                 & (v_channel <= min(255, self._dark_v_max + 35))
                 & dark_pixel_support
+                & (~led_glare)
             )
         else:
             local_bg = cv2.blur(gray, (31, 31))

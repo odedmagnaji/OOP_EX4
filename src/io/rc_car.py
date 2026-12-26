@@ -92,7 +92,7 @@ class TechFPVCarConfig:
     invert_throttle: bool = False
     throttle_min_reverse: int | None = None
     throttle_max_reverse: int | None = None
-    heartbeat_interval_sec: float = 0.05
+    heartbeat_interval_sec: float = 0.025
     stop_burst_count: int = 10
     stop_burst_interval_sec: float = 0.05
 

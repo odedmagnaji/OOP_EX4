@@ -101,7 +101,7 @@ class TestTechFPVCarConfig:
         assert cfg.throttle_min_forward == 146
         assert cfg.throttle_max_forward == 160
         assert cfg.invert_throttle is False
-        assert cfg.heartbeat_interval_sec == pytest.approx(0.05)
+        assert cfg.heartbeat_interval_sec == pytest.approx(0.025)
         assert cfg.stop_burst_count == 10
 
     @pytest.mark.parametrize(

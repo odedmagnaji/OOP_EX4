@@ -46,7 +46,7 @@ class DrivableCorridorAnalyzer:
         wall_margin_px: float = 11.0,
         wall_repulsion_gain: float = 0.65,
         chroma_off_mat_dist: float = 18.0,
-        dash_magnet_weight: float = 6.0,
+        dash_magnet_weight: float = 14.0,
         min_corridor_area_px: int = 220,
         max_row_step_px: int = 8,
         curve_row_step_px: int = 14,
@@ -88,11 +88,15 @@ class DrivableCorridorAnalyzer:
 
         self._prev_target_x: float | None = None
         self._prev_target_y: float | None = None
+        self._committed_turn_dir: float = 0.0
+        self._commit_frames: int = 0
 
     def reset(self) -> None:
-        """Clear temporal smoothing state."""
+        """Clear temporal smoothing and turn-commitment state."""
         self._prev_target_x = None
         self._prev_target_y = None
+        self._committed_turn_dir = 0.0
+        self._commit_frames = 0
 
     def analyze(
         self,
@@ -123,6 +127,7 @@ class DrivableCorridorAnalyzer:
         lab_s = cv2.cvtColor(bgr_s, cv2.COLOR_BGR2Lab)
 
         off_mat_s, surface_on_mat = self._build_off_mat_mask(
+            bgr_s,
             v_s,
             lab_s,
             valid_s,
@@ -136,6 +141,8 @@ class DrivableCorridorAnalyzer:
         free_u8 = np.where(wall_mask_s, np.uint8(0), np.uint8(255))
         seed = self._find_bumper_seed(free_u8)
         if seed is None:
+            self._committed_turn_dir = 0.0
+            self._commit_frames = 0
             return CorridorResult(
                 geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
                 d_forward_ratio=0.0,
@@ -148,6 +155,8 @@ class DrivableCorridorAnalyzer:
         corridor_s = self._expand_monotone_upward_corridor(free_u8, seed_x, seed_y)
         corridor_area = int(np.count_nonzero(corridor_s))
         if corridor_area < self._min_corridor_area:
+            self._committed_turn_dir = 0.0
+            self._commit_frames = 0
             return CorridorResult(
                 geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
                 d_forward_ratio=0.0,
@@ -159,6 +168,8 @@ class DrivableCorridorAnalyzer:
         dist_s = cv2.distanceTransform(corridor_s, cv2.DIST_L2, 5)
         max_dist = float(np.max(dist_s))
         if max_dist < 4.0:
+            self._committed_turn_dir = 0.0
+            self._commit_frames = 0
             return CorridorResult(
                 geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
                 d_forward_ratio=0.0,
@@ -201,6 +212,8 @@ class DrivableCorridorAnalyzer:
             and corridor_dash_px == 0
             and self._is_sliver_against_off_mat(corridor_s, off_mat_s)
         ):
+            self._committed_turn_dir = 0.0
+            self._commit_frames = 0
             return CorridorResult(
                 geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
                 d_forward_ratio=d_forward_ratio,
@@ -208,6 +221,11 @@ class DrivableCorridorAnalyzer:
                 right_clearance_px=0.0,
                 target_bev_xy=None,
             )
+
+        # Release turn commitment once the road straight ahead genuinely opens up.
+        if self._committed_turn_dir != 0.0 and d_forward_ratio >= 0.55:
+            self._committed_turn_dir = 0.0
+            self._commit_frames = 0
 
         left_clear, right_clear = self._compute_side_clearances(
             corridor_s, seed_x, seed_y
@@ -221,7 +239,32 @@ class DrivableCorridorAnalyzer:
             seed_y,
             max_dist=max_dist,
             d_forward_ratio=d_forward_ratio,
+            committed_turn_dir=self._committed_turn_dir,
         )
+
+        # Stronger dashed-line centering on straights and gentle curves: when dashes
+        # are clearly visible inside the corridor near the lookahead row, blend
+        # target_x directly toward the dashed centerline (staying safely away from walls).
+        if (
+            corridor_dash_px >= 12
+            and d_forward_ratio >= 0.55
+            and outside_dash_dir == 0.0
+            and self._committed_turn_dir == 0.0
+        ):
+            dy0 = max(0, int(round(target_y)) - 18)
+            dy1 = min(g, int(round(target_y)) + 19)
+            band_dash = corridor_dash_mask[dy0:dy1, :] & (dist_s[dy0:dy1, :] > 6.5)
+            d_ys, d_xs = np.nonzero(band_dash)
+            if d_xs.size >= 8:
+                dash_cx = float(np.median(d_xs))
+                blended_x = 0.55 * target_x + 0.45 * dash_cx
+                ty_i = int(np.clip(round(target_y), 0, g - 1))
+                bx_i = int(np.clip(round(blended_x), 0, g - 1))
+                if dist_s[ty_i, bx_i] >= 6.5:
+                    target_x = blended_x
+                    best_theta_rad = math.atan2(
+                        target_x - float(seed_x), max(1.0, float(seed_y) - target_y)
+                    )
 
         # Quadratic wall repulsion: zero interference near lane center, smooth
         # progressive inward push when either side gets within wall_margin_px.
@@ -251,12 +294,38 @@ class DrivableCorridorAnalyzer:
             corridor_s, score_map
         )
         combined_strength = max(slowdown_strength, bend_strength)
-        if combined_strength >= 0.20:
+
+        # Out-In-Out wide entry on sharp hairpin approach: while still on the
+        # straight well before turn-in (d_forward >= 0.72), slow down immediately
+        # and gently shift toward the OUTSIDE of the upcoming bend (strictly bounded
+        # by outer wall clearance) so the car clears R_min (~13 cm) without reverse.
+        wide_entry_active = (
+            bend_strength >= 0.45
+            and abs(bend_dir) >= 0.35
+            and d_forward_ratio >= 0.72
+            and self._committed_turn_dir == 0.0
+            and outside_dash_dir == 0.0
+        )
+        if wide_entry_active:
+            out_sign = -math.copysign(1.0, bend_dir)
+            outer_clear = left_clear if out_sign < 0.0 else right_clear
+            safe_margin = self._wall_margin_px + 6.0
+            if outer_clear > safe_margin:
+                clear_scale = float(
+                    np.clip((outer_clear - safe_margin) / 14.0, 0.0, 1.0)
+                )
+                out_bias = out_sign * 0.22 * bend_strength * clear_scale
+                lateral_offset = float(np.clip(lateral_offset + out_bias, -1.0, 1.0))
+            ta_dir = 0.0
+            ta_strength = combined_strength
+        elif combined_strength >= 0.20:
             if bend_strength > slowdown_strength and abs(bend_dir) >= 0.20:
                 ta_dir = float(np.clip(0.75 * bend_dir, -1.0, 1.0))
                 # Gently pre-bias heading toward the upcoming hairpin bend.
                 if abs(heading_error_rad) < 0.22:
-                    heading_error_rad = float(heading_error_rad + 0.28 * bend_dir * bend_strength)
+                    heading_error_rad = float(
+                        heading_error_rad + 0.28 * bend_dir * bend_strength
+                    )
             else:
                 ta_dir = float(np.clip(best_theta_rad / 0.85, -1.0, 1.0))
                 if abs(best_theta_rad) < 0.14:
@@ -266,10 +335,37 @@ class DrivableCorridorAnalyzer:
             ta_dir = 0.0
             ta_strength = 0.0
 
+        # Turn Commitment / Anti-Flip: once committed to a sharp turn against an
+        # outer wall (d_forward < 0.52), forbid sudden sign flips toward the road
+        # behind the apex until the corridor genuinely opens up ahead.
+        if outside_dash_dir == 0.0 and d_forward_ratio < 0.52:
+            if self._committed_turn_dir == 0.0:
+                if abs(lateral_offset) >= 0.55:
+                    self._committed_turn_dir = math.copysign(1.0, lateral_offset)
+                    self._commit_frames = 1
+            else:
+                self._commit_frames += 1
+                if lateral_offset * self._committed_turn_dir < 0.15:
+                    lateral_offset = float(
+                        np.clip(0.85 * self._committed_turn_dir, -1.0, 1.0)
+                    )
+                    heading_error_rad = float(
+                        max(abs(heading_error_rad), 0.55) * self._committed_turn_dir
+                    )
+                    ta_dir = float(0.85 * self._committed_turn_dir)
+                    ta_strength = max(ta_strength, 0.85)
+
         # Empty-bristol guard: if the flooded region has no dashes inside while a
         # clear dashed centerline runs immediately outside one border wall, slow to
         # minimum speed and steer back toward the real track instead of accelerating.
-        if outside_dash_dir != 0.0:
+        # Do not let an entry-lane dash on the opposite side override an active
+        # mid-hairpin turn commitment.
+        if outside_dash_dir != 0.0 and (
+            self._committed_turn_dir == 0.0
+            or outside_dash_dir * self._committed_turn_dir > 0.0
+        ):
+            self._committed_turn_dir = 0.0
+            self._commit_frames = 0
             lateral_offset = float(np.clip(0.85 * outside_dash_dir, -1.0, 1.0))
             heading_error_rad = float(0.55 * outside_dash_dir)
             ta_dir = float(0.85 * outside_dash_dir)
@@ -330,6 +426,7 @@ class DrivableCorridorAnalyzer:
 
     def _build_off_mat_mask(
         self,
+        bgr_s: np.ndarray,
         v_s: np.ndarray,
         lab_s: np.ndarray,
         valid_s: np.ndarray,
@@ -338,7 +435,12 @@ class DrivableCorridorAnalyzer:
         dark_floor_gray_max: float | None,
         calibrated_surface_lab: np.ndarray | None,
     ) -> tuple[np.ndarray, bool]:
-        """Classify off-mat pixels via V-channel darkness and CIE Lab chroma distance."""
+        """Classify off-mat pixels via V-channel darkness and CIE Lab chroma distance.
+
+        Bright blue/purple headlight LED glare near the bottom of the BEV is
+        excluded from chroma off-mat classification so reflections on the white
+        mat never form a fake wall in front of the bumper.
+        """
         g = self._grid
         lower_y = int(round(0.45 * g))
         lower_valid = valid_s[lower_y:, :] & (bin_s[lower_y:, :] == 0)
@@ -353,6 +455,18 @@ class DrivableCorridorAnalyzer:
         non_marking = bin_s == 0
         off_mat = (~valid_s) | (non_marking & (v_s < dark_thresh))
 
+        # Detect bright blue/purple car-headlight LED glare in the lower 35% of BEV.
+        b_ch = bgr_s[:, :, 0].astype(np.int16)
+        g_ch = bgr_s[:, :, 1].astype(np.int16)
+        r_ch = bgr_s[:, :, 2].astype(np.int16)
+        led_glare = np.zeros((g, g), dtype=bool)
+        glare_y0 = int(round(0.65 * g))
+        led_glare[glare_y0:, :] = (
+            (v_s[glare_y0:, :] >= 160)
+            & ((b_ch[glare_y0:, :] - r_ch[glare_y0:, :]) >= 18)
+            & ((b_ch[glare_y0:, :] - g_ch[glare_y0:, :]) >= 10)
+        )
+
         ref_ab: tuple[float, float] | None = None
         if calibrated_surface_lab is not None:
             ref_ab = (
@@ -361,7 +475,9 @@ class DrivableCorridorAnalyzer:
             )
         else:
             near_y = int(round(0.55 * g))
-            near_valid = valid_s[near_y:, :] & (bin_s[near_y:, :] == 0)
+            near_valid = (
+                valid_s[near_y:, :] & (bin_s[near_y:, :] == 0) & (~led_glare[near_y:, :])
+            )
             near_lab = lab_s[near_y:, :][near_valid]
             if near_lab.shape[0] >= 25:
                 med_ab = np.median(near_lab[:, 1:3], axis=0)
@@ -371,7 +487,9 @@ class DrivableCorridorAnalyzer:
             da = lab_s[:, :, 1].astype(np.float32) - ref_ab[0]
             db = lab_s[:, :, 2].astype(np.float32) - ref_ab[1]
             chroma_dist = np.hypot(da, db)
-            off_mat = off_mat | (non_marking & (chroma_dist >= self._chroma_off_mat_dist))
+            off_mat = off_mat | (
+                non_marking & (~led_glare) & (chroma_dist >= self._chroma_off_mat_dist)
+            )
 
         sy0, sy1 = int(round(0.65 * g)), int(round(0.96 * g))
         sx0, sx1 = int(round(0.25 * g)), int(round(0.75 * g))
@@ -749,6 +867,7 @@ class DrivableCorridorAnalyzer:
         *,
         max_dist: float,
         d_forward_ratio: float,
+        committed_turn_dir: float = 0.0,
     ) -> tuple[float, float, float, float]:
         """Cast vectorized polar rays inside ``corridor_s`` and pick the optimal target."""
         g = self._grid
@@ -797,6 +916,13 @@ class DrivableCorridorAnalyzer:
                     dir_sign = math.copysign(1.0, turn_opening_bias)
                     align = np.clip(self._ray_sin * dir_sign, -0.5, 1.0)
                     ray_objective = ray_objective * (1.0 + 0.85 * abs(turn_opening_bias) * align)
+
+        # When committed to a sharp turn against a close wall, strongly favor rays
+        # in the committed turn direction so the target never flips back to the entry road.
+        if committed_turn_dir != 0.0 and d_forward_ratio < 0.55:
+            commit_align = self._ray_sin * committed_turn_dir
+            commit_weight = np.where(commit_align >= 0.0, 1.0 + 0.9 * commit_align, 0.25)
+            ray_objective = ray_objective * commit_weight
 
         smooth_obj = np.convolve(ray_objective, self._smooth_kernel, mode="same")
 
