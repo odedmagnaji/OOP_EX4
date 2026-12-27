@@ -292,3 +292,52 @@ class TestFPVSimulatorAndAutonomousLap:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         assert cv2.imwrite(str(out_path), preview) is True
         assert out_path.exists() and out_path.stat().st_size > 0
+
+    @pytest.mark.parametrize(
+        ("preset", "max_off_track"),
+        [
+            ("lab_white_1", 0),
+            ("lab_white_2", 0),
+            ("lab_pink", 2),
+        ],
+    )
+    def test_web_sim_profile_clears_all_three_lab_tracks_cleanly(
+        self, preset: str, max_off_track: int
+    ) -> None:
+        """Web UI simulator profile completes full laps through all curves on every lab preset."""
+        from src.sim.presets import (
+            LabControlProfile,
+            TechFPVSimProfile,
+            create_lab_pipeline,
+        )
+
+        profile = LabControlProfile.for_web_sim()
+        track = RaceTrackMap(track_preset=preset, distractors=True)
+        camera = FPVCameraRenderer.from_tech_fpv(
+            track,
+            profile=TechFPVSimProfile(),
+            frame_size=(320, 240),
+        )
+        _, detector, pid_ctrl, renderer, kinematics = create_lab_pipeline(
+            frame_size=(320, 240),
+            profile=profile,
+        )
+        sim = FPVSimulator(
+            track=track,
+            camera=camera,
+            kinematics=kinematics,
+            fps=TechFPVSimProfile().fps,
+            max_sim_sec=60.0,
+        )
+        runner = AutonomousSimRunner(
+            simulator=sim,
+            detector=detector,
+            controller=pid_ctrl,
+            renderer=renderer,
+            target_laps=1,
+            max_sim_sec=60.0,
+        )
+        metrics, _ = runner.run()
+        assert metrics.laps_completed >= 1
+        assert metrics.elapsed_sec < 40.0
+        assert metrics.off_track_frames <= max_off_track

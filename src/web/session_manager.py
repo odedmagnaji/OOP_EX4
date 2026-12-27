@@ -713,7 +713,11 @@ class PipelineManager:
         simulator: FPVSimulator | None = None
 
         try:
-            profile = LabControlProfile()
+            profile = (
+                LabControlProfile.for_web_sim()
+                if config.mode == "sim"
+                else LabControlProfile()
+            )
             if config.mode == "sim":
                 track = RaceTrackMap(track_preset=config.track, distractors=True)
                 camera = FPVCameraRenderer.from_tech_fpv(
@@ -755,7 +759,11 @@ class PipelineManager:
                 image_height=float(profile.bev_size[1]),
                 meters_per_pixel=profile.lane_width_m / profile.bev_lane_width_px,
                 wheelbase_m=_WHEELBASE_M,
-                max_steering_rad=math.radians(_MAX_STEERING_DEG),
+                max_steering_rad=(
+                    profile.max_steering_rad
+                    if config.mode == "sim"
+                    else math.radians(_MAX_STEERING_DEG)
+                ),
                 lookahead_ratio=0.55 if config.mode == "live" else profile.lookahead_ratio,
                 min_speed=profile.min_speed,
                 max_speed=profile.max_speed,

@@ -74,8 +74,31 @@ class LabControlProfile:
     kp: float = 50.0
     ki: float = 0.15
     kd: float = 2.0
+    heading_weight: float = 1.6
     min_speed: float = 15.0
     max_speed: float = 55.0
+    error_speed_gain: float = 0.55
+    curvature_speed_gain: float = 12.0
+
+    @classmethod
+    def for_web_sim(cls) -> LabControlProfile:
+        """Tuned simulator profile completing clean multi-lap runs on all 3 lab tracks.
+
+        Uses 30-degree steering clearance (matching the existing zero-off-track
+        sim regression) and stronger curvature/heading braking so all tight
+        hairpins on ``lab_pink``, ``lab_white_1``, and ``lab_white_2`` clear cleanly.
+        """
+        return cls(
+            max_steering_rad=math.radians(30.0),
+            lookahead_ratio=0.70,
+            far_field_crop_ratio=0.78,
+            kp=78.0,
+            heading_weight=2.7,
+            min_speed=14.0,
+            max_speed=52.0,
+            error_speed_gain=1.1,
+            curvature_speed_gain=45.0,
+        )
 
     def __post_init__(self) -> None:
         if (
@@ -179,11 +202,11 @@ def create_lab_pipeline(
         kp=26.0 if is_live else cfg.kp,
         ki=0.05 if is_live else cfg.ki,
         kd=3.5 if is_live else cfg.kd,
-        heading_weight=0.9 if is_live else 1.6,
+        heading_weight=0.9 if is_live else cfg.heading_weight,
         min_speed=cfg.min_speed,
         max_speed=38.0 if is_live else cfg.max_speed,
-        error_speed_gain=0.85 if is_live else 0.55,
-        curvature_speed_gain=340.0 if is_live else 12.0,
+        error_speed_gain=0.85 if is_live else cfg.error_speed_gain,
+        curvature_speed_gain=340.0 if is_live else cfg.curvature_speed_gain,
         steering_speed_gain=0.55 if is_live else 0.0,
         k_curvature=2500.0 if is_live else 0.0,
         curvature_deadband=0.0014 if is_live else 0.0,

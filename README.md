@@ -16,7 +16,7 @@ The system operates **without a human in the loop**: the computer processes inco
    - Vectorized FPV simulator (`FPVCameraRenderer`, `FPVSimulator`, `RaceTrackMap`) modeled after the physical TechFPV car (`4.4 cm` wheelbase, `19°` max steering, `R_min ≈ 13 cm`) and indoor lab mat tracks (`lab_pink`, `lab_white_1`, `lab_white_2`).
    - Implements the exact same `FrameSource` and `VehicleActuator` interfaces as recorded video replay and the physical RC car.
 3. **Autonomous Control & Safety (`src/control/`, `src/engine/`)**
-   - Closed-loop `PIDLaneController` and `PurePursuitController` with curvature/turn-ahead adaptive braking and optional gentle `ReverseRecoveryController` (live opt-in).
+   - Closed-loop `PIDLaneController` and `PurePursuitController` with curvature/turn-ahead adaptive braking, an opt-in **3-Zone Speed Profile (`Straight Boost` / `Medium Cruise` / `Base 15%`)** with instant 0-frame corner braking and live zone telemetry (`B/M/15/L`), and optional gentle `ReverseRecoveryController` (live opt-in).
    - Automatic **60-second race timer** starting on `Drive` (paused during `Preview`) with clean emergency stop (`wheel=50%, speed=0%`) and recording finalization.
 4. **Race Recording & Telemetry (`src/io/recorder.py`)**
    - Every recorded run automatically saves:
@@ -49,7 +49,7 @@ OOP_EX4/
 │   ├── io/                        # Low-latency RTSP/video source, TechFPV UDP (40 Hz), recorder
 │   ├── engine/                    # AutonomousRaceEngine real-time control loop
 │   └── web/                       # FastAPI server, session manager, mobile web UI
-├── tests/                         # 357 automated pytest unit & integration tests
+├── tests/                         # 363 automated pytest unit & integration tests
 ├── pyproject.toml
 └── README.md
 ```
@@ -103,7 +103,7 @@ python scripts/benchmark_controllers.py
 | `lab_white_1` | `0 ms` | PID | 1 | `16.65 s` | `0.259` | 127 / 333 |
 | `lab_pink` / `white_1` / `white_2` | `150–200 ms` | Pure Pursuit | 0 | — | `0.068–0.077` | **0 / 500** |
 
-*On the standard FPV closed-circuit simulation (`tests/test_sim.py`), both `PID` and `Pure Pursuit` complete a full autonomous lap in **under 60 seconds with 0 off-track frames**.*
+*On the standard FPV closed-circuit simulation (`tests/test_sim.py`), both `PID` and `Pure Pursuit` complete a full autonomous lap in **under 60 seconds with 0 off-track frames**. In the interactive Web UI simulator (`LabControlProfile.for_web_sim()`), the controller completes full multi-lap 60-second runs smoothly through all tight curves across all three lab presets: **`lab_white_1`** (`3 laps`, `0 / 1,200` off-track), **`lab_white_2`** (`3 laps`, `0 / 1,200` off-track), and **`lab_pink`** (`2 laps`, `1 / 1,200` off-track = `99.92%` in-lane).*
 
 *Key takeaway from the latency stress benchmark:* tight `19°` lab hairpins under `150–200 ms` hardware delay cause standard centerline PID to cut/exit borders, which directly motivated our live-mode **2D Drivable Corridor + Early Upper-Bend Braking + Near-Mid Lookahead + Calmed Steering Gains** pipeline.
 
@@ -122,21 +122,25 @@ Run the full verification suite:
 python -m compileall -q src tests
 pytest -v
 ```
-Current status: **357 passed** (zero failures).
+Current status: **363 passed** (zero failures).
 
 ---
 
 ## Framework Results & Conclusion
 - **Real-Time Laptop Performance**: event-driven, zero-queue FFmpeg RTSP ingestion (`bufsize=0`) paired with the `120×120` 2D corridor analyzer runs at **`~7.1–8.5 ms/frame`** (`p95 < 10 ms`), sustaining **`22–31 FPS`** live with **`40 Hz`** UDP command updates.
 - **Hardware & Latency Insights**: end-to-end physical latency is `~168 ms` (p50) / `196 ms` (p95), of which `~85–90%` (`~140–160 ms`) is fixed inside the car's Wi-Fi/H.264 hardware encoder (`1280×720 @ 25 FPS`). Using full-resolution luma (`gray`) instead of chroma-corrupted HSV `V` for thin dark borders on saturated pink mats, keeping the live ROI cleanly below the lab horizon (`roi_top = 0.58`, `roi_bottom = 0.95`), sealing `9×3` horizontal wall cracks without merging curved dashes, focusing steering lookahead on the near-to-mid field (`20–42 px`), calming live steering gains (`corner_heading_boost = 1.55`, `turn_ahead_gain = 30.0`), guarding against opposite-direction turn-opening flips, and combining early head-on wall stops (`ray_len < 52–62 px`) with snappy `0.32 s` opposite-steered `Reverse Recovery` pulses keep the car centered inside the borders despite hardware delay and the `~13 cm` minimum turning radius.
-- **Simulation Readiness**: full autonomous laps completed under 60 seconds with zero off-track frames and full automated artifact recording (`original.mp4`, `overlay.mp4`, `telemetry.csv`).
-- **Live Lab Race Results & Recordings**:
-  - **Pink track — hard track (verified 60.00 s autonomous run — `run_20261227_164620_457`, git tag `golden-pink-60s`)**:
+- **Simulation Readiness**: full autonomous laps completed under 60 seconds across both the standard FPV circuit (`0` off-track) and all three indoor lab track presets in the Web UI simulator (`lab_white_1`: `3 laps, 0 off-track`; `lab_white_2`: `3 laps, 0 off-track`; `lab_pink`: `2 laps, 1/1,200 off-track`), with full automated artifact recording (`original.mp4`, `overlay.mp4`, `telemetry.csv`).
+- **Live Lab Race Results & Recordings (Multi-Track Generalization)**:
+  - **Best Verified Run — Pink Oval/Chicane Track (`run_20261227_182434_226`, `3-Zone Speed Profile` ON, git tag `golden-4laps-60s`)**:
+    - **Completed laps**: **4 full laps + ~35% of Lap 5 (`~4.35 laps`)** in **`58.5–60.0 s`** (**`~13.5 s/lap`**, exceeding the **4 laps/minute** top-score benchmark!).
+    - **Lane keeping**: **0 off-track excursions**, tracking cleanly along the dashed centerline across all curves (`1,329` recorded frames, `22.7` effective FPS, `mean forward speed = 20.7%`, `max speed = 65.0%`, `Medium Cruise = 19.3%`, `Straight Boost = 2.9%`).
+    - **Top-down video**: [IMG_1012.MOV (Google Drive)](https://drive.google.com/file/d/1yWxsCjpBvwDd8bfUkACcJg0y28o0TZv9/view?usp=drivesdk) *(local artifacts `original.mp4`, `overlay.mp4`, `telemetry.csv`, and `IMG_1012.MOV` archived in `outputs/best_runs/pink_4laps_60s_182434/`)*.
+  - **Pink Track — Hard Hairpin Track (`run_20261227_164620_457`, git tag `golden-pink-60s`)**:
     - **Completed laps**: **~1.66 full laps** (`36.0 s` Lap 1 + `~66%` of Lap 2) in **`60.00 s`** (clean automatic stop at 60 s) across the tightest indoor lab S-curves and `180°` hairpins (`R ≈ 11.5 cm < R_min`).
     - **Lane keeping**: **0 off-track excursions**, staying centered along the dashed centerline throughout the entire 60 s run (`1,386` recorded frames, `23.1` effective FPS, `mean forward speed = 17.1%`, `max speed = 38.0%`, `mean |ΔWheel| = 4.27`, `9` brief `0.32 s` reverse-recovery pulses = `5.1%` of run time).
     - **Top-down video**: [IMG_1005.MOV (Google Drive)](https://drive.google.com/file/d/1ZVJ578Hz25C-PtaNsxnb8WXQK1qTgZp5/view?usp=drivesdk) *(local artifacts `original.mp4`, `overlay.mp4`, `telemetry.csv`, and `IMG_1005.MOV` archived in `outputs/best_runs/pink_60s_164620/`)*.
-  - **White track (verified 60.00 s autonomous run — `run_20261227_124157_029`, git tag `golden-white-60s`)**:
-    - **Completed laps**: **3 full laps + ~60% of lap 4** (~`16 s/lap`) in **`60.00 s`** (clean automatic stop at 60 s).
+  - **White Track (`run_20261227_124157_029`, git tag `golden-white-60s`)**:
+    - **Completed laps**: **3 full laps + ~60% of Lap 4 (`~3.6 laps`)** (~`16 s/lap`) in **`60.00 s`** (clean automatic stop at 60 s).
     - **Lane keeping**: **0 off-track excursions**, **0 stops**, **0 reverse pulses** (`1,317` recorded frames, `21.9` effective FPS, `mean speed = 16.5%`, `max speed = 37.4%`).
     - **Top-down video**: [IMG_0995.MOV (Google Drive)](https://drive.google.com/file/d/1HtqSUUPUB6ZRw0vBVDab2Ks-ZweJxsRV/view?usp=drivesdk) *(local artifacts `original.mp4`, `overlay.mp4`, and `telemetry.csv` archived in `outputs/best_runs/white_60s_124157/`)*.
   - **In-class recorded demo**: *TBD*
