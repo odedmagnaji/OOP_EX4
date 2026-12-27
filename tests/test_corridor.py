@@ -362,5 +362,46 @@ def test_bottom_blue_purple_led_glare_is_not_classified_as_off_mat_wall() -> Non
     assert res.geometry.surface_on_mat is True
 
 
+def test_empty_borderless_mat_without_solid_flanks_returns_zero_confidence() -> None:
+    """Empty pink/white mat with no flanking solid lane borders must return Conf=0.0."""
+    analyzer = DrivableCorridorAnalyzer()
+    # Synthetic calibrated pink mat with zero solid borders on either side
+    # (only a tiny far noise speck at top).
+    pink_bgr = np.full((240, 240, 3), (175, 130, 195), dtype=np.uint8)
+    valid = np.ones((240, 240), dtype=bool)
+    bin_empty = np.zeros((240, 240), dtype=np.uint8)
+    cv2.rectangle(bin_empty, (110, 12), (125, 22), 255, thickness=-1)
+
+    res = analyzer.analyze(bin_empty, pink_bgr, valid, dark_floor_gray_max=120.0)
+    assert res.geometry.confidence == 0.0
+
+
+def test_sharp_hairpin_around_inner_apex_never_flips_outward_to_dead_end_pocket() -> None:
+    """Right hairpin with inner right apex and wide upper-left pocket must steer RIGHT."""
+    from src.sim.presets import create_lab_pipeline
+
+    analyzer = DrivableCorridorAnalyzer()
+    _, _, live_pid, _, _ = create_lab_pipeline((640, 360), use_blackhat_dark_filter=True)
+    bgr, valid = _white_bev()
+
+    # Outer curved wall across top-left -> top-right and inner right apex
+    # (x=138..239, y=165..239), matching the pink hairpin geometry in 125907 f=168.
+    bin_img = np.zeros((240, 240), dtype=np.uint8)
+    outer_arc = np.array(
+        [[48, 239], [48, 115], [95, 72], [165, 45], [239, 40]], dtype=np.int32
+    )
+    cv2.polylines(bin_img, [outer_arc], False, 255, thickness=6)
+    cv2.line(bin_img, (138, 165), (239, 130), 255, thickness=6)
+    cv2.line(bin_img, (138, 165), (138, 239), 255, thickness=6)
+
+    res = analyzer.analyze(bin_img, bgr, valid, dark_floor_gray_max=105.0)
+    cmd = live_pid.compute_command(res.geometry, frame_index=0, timestamp_sec=0.0)
+    assert res.geometry.confidence > 0.30
+    assert res.geometry.turn_ahead_direction > 0.0
+    assert cmd.wheel > 50.0
+    assert cmd.speed <= 20.0
+
+
+
 
 

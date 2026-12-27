@@ -193,17 +193,29 @@ class DrivableCorridorAnalyzer:
         d_forward_ratio = self._compute_forward_clearance_ratio(
             corridor_s, dist_s, seed_x, seed_y
         )
-        # Reject thin white-bristol margin slivers squeezed between the outer black
-        # border and the off-mat floor (no dashes inside, d_forward < 0.22): return
-        # Conf=0.0 so turn_coast / reverse recovery pulls back into the track instead
-        # of steering along the bristol margin onto the floor.
-        # Reject off-mat floor or thin white-bristol margin slivers squeezed between
-        # the outer black border and off-mat floor: return Conf=0.0 so turn_coast /
-        # reverse recovery pulls back into the track instead of driving on the floor.
-        if (not surface_on_mat and d_forward_ratio < 0.15) or (
-            d_forward_ratio < 0.22
-            and corridor_dash_px == 0
-            and self._is_sliver_against_off_mat(corridor_s, off_mat_s)
+        # Reject off-mat floor, empty borderless mat, or pinned-nose / bristol sliver
+        # (no dashes inside with d_forward < 0.25): return Conf=0.0 so the car halts
+        # or triggers Reverse Recovery cleanly instead of driving across empty mat.
+        solid_only_s = wall_mask_s & (~off_mat_s)
+        left_flanks, right_flanks = self._count_solid_flank_rows(
+            corridor_s, solid_only_s
+        )
+        no_solid_borders = left_flanks < 2 and right_flanks < 2
+        pinned_without_dashes = (
+            corridor_dash_px == 0
+            and d_forward_ratio < 0.25
+            and outside_dash_dir == 0.0
+            and not (left_flanks >= 12 and right_flanks >= 12)
+        )
+        if (
+            (not surface_on_mat and d_forward_ratio < 0.15)
+            or no_solid_borders
+            or pinned_without_dashes
+            or (
+                d_forward_ratio < 0.22
+                and corridor_dash_px == 0
+                and self._is_sliver_against_off_mat(corridor_s, off_mat_s)
+            )
         ):
             return CorridorResult(
                 geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
@@ -217,14 +229,28 @@ class DrivableCorridorAnalyzer:
             corridor_s, seed_x, seed_y
         )
 
+        # Compute upper-corridor bend before polar targeting so strong unambiguous
+        # hairpins guide polar exit selection away from dead-end outer pockets.
+        bend_dir, bend_strength = self._compute_upper_corridor_bend(
+            corridor_s, score_map
+        )
+
         # Cast vectorized polar rays inside corridor_s (stopping at first wall).
-        best_theta_rad, best_ray_len, target_x, target_y = self._select_polar_target(
+        (
+            best_theta_rad,
+            best_ray_len,
+            target_x,
+            target_y,
+            turn_opening_bias,
+        ) = self._select_polar_target(
             corridor_s,
             score_map,
             seed_x,
             seed_y,
             max_dist=max_dist,
             d_forward_ratio=d_forward_ratio,
+            bend_dir=bend_dir,
+            bend_strength=bend_strength,
         )
 
         # Gentle temporal smoothing on near-field target (x, y) to eliminate
@@ -246,34 +272,50 @@ class DrivableCorridorAnalyzer:
 
         # Quadratic wall repulsion: zero interference near lane center, smooth
         # progressive inward push when either side gets within wall_margin_px.
+        # Soften repulsion on the INSIDE apex of an active strong bend so hugging
+        # the inner hairpin corner does not slam steering outward into the outer wall.
         repulsion = 0.0
         margin = self._wall_margin_px
         if left_clear < margin:
             frac = (margin - left_clear) / margin
-            repulsion += self._wall_repulsion_gain * (frac * frac)
+            scale = 0.35 if (bend_strength >= 0.75 and bend_dir < -0.5) else 1.0
+            repulsion += scale * self._wall_repulsion_gain * (frac * frac)
         if right_clear < margin:
             frac = (margin - right_clear) / margin
-            repulsion -= self._wall_repulsion_gain * (frac * frac)
-
-        # Normalized lateral offset in [-1, 1] combining target x and wall repulsion.
-        norm_half_w = max(18.0, min(36.0, max_dist * 1.15))
-        raw_offset = (target_x - (0.5 * float(g))) / norm_half_w + repulsion
-        lateral_offset = float(np.clip(raw_offset, -1.0, 1.0))
-
-        # Heading error in radians matches LaneGeometry convention (+ right, - left).
-        heading_error_rad = float(best_theta_rad)
+            scale = 0.35 if (bend_strength >= 0.75 and bend_dir > 0.5) else 1.0
+            repulsion -= scale * self._wall_repulsion_gain * (frac * frac)
 
         # Early slowdown & turn-in from BOTH forward wall clearance AND upper-third
         # corridor bend (detects rounded hairpins ~0.5s before hitting the outer wall).
         slowdown_strength = float(
             np.clip((0.78 - d_forward_ratio) / (0.78 - 0.28), 0.0, 1.0)
         )
-        bend_dir, bend_strength = self._compute_upper_corridor_bend(
-            corridor_s, score_map
+
+        # Normalized lateral offset in [-1, 1] combining target x and wall repulsion.
+        norm_half_w = max(18.0, min(36.0, max_dist * 1.15))
+        raw_offset = (target_x - (0.5 * float(g))) / norm_half_w + repulsion
+        # In genuine tight hairpins (d_forward < 0.52 and strong lateral opening >= 0.42
+        # that agrees with upper-corridor bend), push steering authority earlier
+        # without affecting straights or moderate white-track curves.
+        sharp_turn_opening = (
+            d_forward_ratio < 0.52
+            and abs(turn_opening_bias) >= 0.42
+            and (bend_strength < 0.30 or (turn_opening_bias * bend_dir) > 0.0)
         )
+        if sharp_turn_opening:
+            raw_offset += 0.24 * turn_opening_bias
+        lateral_offset = float(np.clip(raw_offset, -1.0, 1.0))
+
+        # Heading error in radians matches LaneGeometry convention (+ right, - left).
+        heading_error_rad = float(best_theta_rad)
+
         combined_strength = max(slowdown_strength, bend_strength)
         if combined_strength >= 0.20:
-            if bend_strength > slowdown_strength and abs(bend_dir) >= 0.20:
+            if sharp_turn_opening:
+                ta_dir = float(np.clip(best_theta_rad / 0.75, -1.0, 1.0))
+                if abs(best_theta_rad) < 0.14:
+                    ta_dir = float(np.clip(0.80 * turn_opening_bias, -1.0, 1.0))
+            elif bend_strength > slowdown_strength and abs(bend_dir) >= 0.20:
                 # Upper-corridor bend primarily slows the car early with only a
                 # gentle pre-turn hint so far-field noise never triggers full-lock zigzag.
                 ta_dir = float(np.clip(0.28 * bend_dir, -0.35, 0.35))
@@ -695,6 +737,27 @@ class DrivableCorridorAnalyzer:
         return 0.0
 
     @staticmethod
+    def _count_solid_flank_rows(
+        corridor_s: np.ndarray, solid_only_s: np.ndarray
+    ) -> tuple[int, int]:
+        """Count near-to-mid rows where solid lane borders directly flank the corridor."""
+        h, w = corridor_s.shape
+        y0 = max(0, int(round(0.25 * h)))
+        y1 = min(h, int(round(0.95 * h)))
+        left_count = 0
+        right_count = 0
+        for y in range(y0, y1, 2):
+            xs = np.flatnonzero(corridor_s[y] > 0)
+            if xs.size < 6:
+                continue
+            cl, cr = int(xs[0]), int(xs[-1])
+            if np.any(solid_only_s[y, max(0, cl - 4) : cl + 1]):
+                left_count += 1
+            if np.any(solid_only_s[y, cr : min(w, cr + 5)]):
+                right_count += 1
+        return (left_count, right_count)
+
+    @staticmethod
     def _is_sliver_against_off_mat(
         corridor_s: np.ndarray, off_mat_s: np.ndarray
     ) -> bool:
@@ -809,7 +872,9 @@ class DrivableCorridorAnalyzer:
         *,
         max_dist: float,
         d_forward_ratio: float,
-    ) -> tuple[float, float, float, float]:
+        bend_dir: float = 0.0,
+        bend_strength: float = 0.0,
+    ) -> tuple[float, float, float, float, float]:
         """Cast vectorized polar rays inside ``corridor_s`` and pick the optimal target."""
         g = self._grid
         rx = seed_x + self._ray_dx
@@ -839,11 +904,11 @@ class DrivableCorridorAnalyzer:
 
         # When a wall blocks straight ahead (d_forward_ratio < 0.65, e.g. a 90-deg
         # L-turn), straight rays can be occluded by the inner corner and favor the
-        # dead-end outer corner pocket. Use the flooded corridor's own upper-band
+        # dead-end outer corner pocket. Use the flooded corridor's upper-band
         # medial-axis opening to bias toward the true turn exit around the corner.
         turn_opening_bias = 0.0
+        y_band_hi = max(8, seed_y - 14)
         if d_forward_ratio < 0.65:
-            y_band_hi = max(8, seed_y - 14)
             band_scores = score_map[:y_band_hi, :]
             total_w = float(np.sum(band_scores))
             if total_w > 1.0:
@@ -852,11 +917,17 @@ class DrivableCorridorAnalyzer:
                 turn_opening_bias = float(
                     np.clip((open_cx - float(seed_x)) / 24.0, -1.0, 1.0)
                 )
-                if abs(turn_opening_bias) >= 0.25:
-                    # Boost rays aligned with the flooded turn exit; penalize dead-end side.
-                    dir_sign = math.copysign(1.0, turn_opening_bias)
-                    align = np.clip(self._ray_sin * dir_sign, -0.5, 1.0)
-                    ray_objective = ray_objective * (1.0 + 0.85 * abs(turn_opening_bias) * align)
+            # If the upper corridor clearly bends one way (e.g. tight hairpin around
+            # an inner apex), never let a wide dead-end outer corner pocket flip
+            # turn_opening_bias to the opposite side.
+            if bend_strength >= 0.70 and abs(bend_dir) >= 0.50:
+                if turn_opening_bias * bend_dir <= 0.0:
+                    turn_opening_bias = float(np.clip(0.75 * bend_dir, -1.0, 1.0))
+            if abs(turn_opening_bias) >= 0.25:
+                # Boost rays aligned with the flooded turn exit; penalize dead-end side.
+                dir_sign = math.copysign(1.0, turn_opening_bias)
+                align = np.clip(self._ray_sin * dir_sign, -0.5, 1.0)
+                ray_objective = ray_objective * (1.0 + 0.85 * abs(turn_opening_bias) * align)
 
         smooth_obj = np.convolve(ray_objective, self._smooth_kernel, mode="same")
 
@@ -889,7 +960,6 @@ class DrivableCorridorAnalyzer:
         # If a sharp L-turn is opening around an inner corner, blend target toward
         # the flooded corridor's exit ridge so the car initiates the turn cleanly.
         if d_forward_ratio < 0.65 and abs(turn_opening_bias) >= 0.30:
-            y_band_hi = max(8, seed_y - 14)
             band_scores = score_map[:y_band_hi, :]
             if float(np.max(band_scores)) > 0.0:
                 xs_grid = np.arange(g, dtype=np.float64)[None, :]
@@ -908,7 +978,7 @@ class DrivableCorridorAnalyzer:
                     ty = 0.35 * ty + 0.65 * exit_y
                     best_theta = math.atan2(tx - float(seed_x), max(1.0, float(seed_y) - ty))
 
-        return (best_theta, best_len, tx, ty)
+        return (best_theta, best_len, tx, ty, turn_opening_bias)
 
     @staticmethod
     def _build_centerline_polyline(
