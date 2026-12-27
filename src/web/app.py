@@ -17,7 +17,11 @@ from src.web.models import (
     DEFAULT_CAR_IP,
     DEFAULT_CONTROL_PORT,
     DEFAULT_MAX_THROTTLE,
+    DEFAULT_MEDIUM_CRUISE_SPEED,
+    DEFAULT_PRE_CORNER_BRAKE_FRAMES,
     DEFAULT_RTSP_URL,
+    DEFAULT_SPEED_PROFILE_ENABLED,
+    DEFAULT_STRAIGHT_BOOST_SPEED,
     DEFAULT_THROTTLE_MIN_FORWARD,
     DEFAULT_TRIM,
     RunMode,
@@ -48,6 +52,10 @@ class StartRequest(BaseModel):
     rtsp_url: str = DEFAULT_RTSP_URL
     pace_realtime: bool = True
     start_in_preview: bool = False
+    speed_profile_enabled: bool = DEFAULT_SPEED_PROFILE_ENABLED
+    straight_boost_speed: int = DEFAULT_STRAIGHT_BOOST_SPEED
+    medium_cruise_speed: int = DEFAULT_MEDIUM_CRUISE_SPEED
+    pre_corner_brake_frames: int = DEFAULT_PRE_CORNER_BRAKE_FRAMES
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -59,6 +67,10 @@ class ConfigUpdateRequest(BaseModel):
     trim: int | None = None
     record: bool | None = None
     reverse_recovery: bool | None = None
+    speed_profile_enabled: bool | None = None
+    straight_boost_speed: int | None = None
+    medium_cruise_speed: int | None = None
+    pre_corner_brake_frames: int | None = None
 
 
 def _build_placeholder_jpeg() -> bytes:
@@ -127,6 +139,10 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
                 rtsp_url=req.rtsp_url,
                 pace_realtime=req.pace_realtime,
                 start_in_preview=req.start_in_preview,
+                speed_profile_enabled=req.speed_profile_enabled,
+                straight_boost_speed=req.straight_boost_speed,
+                medium_cruise_speed=req.medium_cruise_speed,
+                pre_corner_brake_frames=req.pre_corner_brake_frames,
             )
             status = pipeline.start(cfg)
             return JSONResponse(status.to_dict())
@@ -165,6 +181,10 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
                 trim=req.trim,
                 record=req.record,
                 reverse_recovery=req.reverse_recovery,
+                speed_profile_enabled=req.speed_profile_enabled,
+                straight_boost_speed=req.straight_boost_speed,
+                medium_cruise_speed=req.medium_cruise_speed,
+                pre_corner_brake_frames=req.pre_corner_brake_frames,
             )
             return JSONResponse(status.to_dict())
         except (ConfigurationError, RCControlError) as exc:

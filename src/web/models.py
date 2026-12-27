@@ -32,6 +32,16 @@ DEFAULT_CAR_IP: str = "172.16.11.1"
 DEFAULT_CONTROL_PORT: int = 23458
 DEFAULT_RTSP_URL: str = "rtsp://172.16.11.1/live/ch00_1"
 
+DEFAULT_SPEED_PROFILE_ENABLED: bool = False
+MIN_BOOST_SPEED_PCT: int = 15
+MAX_BOOST_SPEED_PCT: int = 90
+DEFAULT_STRAIGHT_BOOST_SPEED: int = 45
+MIN_MEDIUM_SPEED_PCT: int = 15
+MAX_MEDIUM_SPEED_PCT: int = 60
+DEFAULT_MEDIUM_CRUISE_SPEED: int = 26
+MAX_PRE_CORNER_BRAKE_FRAMES: int = 2
+DEFAULT_PRE_CORNER_BRAKE_FRAMES: int = 0
+
 
 def validate_int_bounds(value: int, name: str, *, min_value: int, max_value: int) -> int:
     """Validate an integer parameter within inclusive bounds."""
@@ -63,6 +73,10 @@ class SessionConfig:
     pace_realtime: bool = True
     start_in_preview: bool = False
     max_drive_duration_sec: float | None = 60.0
+    speed_profile_enabled: bool = DEFAULT_SPEED_PROFILE_ENABLED
+    straight_boost_speed: int = DEFAULT_STRAIGHT_BOOST_SPEED
+    medium_cruise_speed: int = DEFAULT_MEDIUM_CRUISE_SPEED
+    pre_corner_brake_frames: int = DEFAULT_PRE_CORNER_BRAKE_FRAMES
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -130,6 +144,26 @@ class SessionConfig:
             object.__setattr__(
                 self, "max_drive_duration_sec", float(self.max_drive_duration_sec)
             )
+        if not isinstance(self.speed_profile_enabled, bool):
+            raise ConfigurationError("speed_profile_enabled must be a bool.")
+        validate_int_bounds(
+            self.straight_boost_speed,
+            "straight_boost_speed",
+            min_value=MIN_BOOST_SPEED_PCT,
+            max_value=MAX_BOOST_SPEED_PCT,
+        )
+        validate_int_bounds(
+            self.medium_cruise_speed,
+            "medium_cruise_speed",
+            min_value=MIN_MEDIUM_SPEED_PCT,
+            max_value=MAX_MEDIUM_SPEED_PCT,
+        )
+        validate_int_bounds(
+            self.pre_corner_brake_frames,
+            "pre_corner_brake_frames",
+            min_value=0,
+            max_value=MAX_PRE_CORNER_BRAKE_FRAMES,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +199,14 @@ class SessionStatus:
     recording_dir: str | None = None
     drive_elapsed_sec: float = 0.0
     max_drive_duration_sec: float | None = 60.0
+    speed_profile_enabled: bool = DEFAULT_SPEED_PROFILE_ENABLED
+    straight_boost_speed: int = DEFAULT_STRAIGHT_BOOST_SPEED
+    medium_cruise_speed: int = DEFAULT_MEDIUM_CRUISE_SPEED
+    pre_corner_brake_frames: int = DEFAULT_PRE_CORNER_BRAKE_FRAMES
+    zone_boost_pct: float = 0.0
+    zone_medium_pct: float = 0.0
+    zone_base_pct: float = 0.0
+    zone_full_lock_pct: float = 0.0
 
     def to_dict(self) -> dict[str, str | int | float | bool | None]:
         """Serialize status into a JSON-compatible dictionary."""
@@ -198,6 +240,14 @@ class SessionStatus:
             "recording_dir": self.recording_dir,
             "drive_elapsed_sec": round(self.drive_elapsed_sec, 2),
             "max_drive_duration_sec": self.max_drive_duration_sec,
+            "speed_profile_enabled": self.speed_profile_enabled,
+            "straight_boost_speed": self.straight_boost_speed,
+            "medium_cruise_speed": self.medium_cruise_speed,
+            "pre_corner_brake_frames": self.pre_corner_brake_frames,
+            "zone_boost_pct": round(self.zone_boost_pct, 1),
+            "zone_medium_pct": round(self.zone_medium_pct, 1),
+            "zone_base_pct": round(self.zone_base_pct, 1),
+            "zone_full_lock_pct": round(self.zone_full_lock_pct, 1),
         }
 
 

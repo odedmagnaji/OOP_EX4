@@ -64,6 +64,11 @@ class PIDLaneController(DrivingController):
         corner_heading_boost: float = 1.0,
         turn_coast_max_frames: int = 0,
         turn_coast_speed: float = 15.0,
+        speed_profile_enabled: bool = False,
+        straight_boost_speed: float = 45.0,
+        medium_cruise_speed: float = 26.0,
+        straight_boost_confirm_frames: int = 3,
+        pre_corner_brake_frames: int = 0,
         default_dt_sec: float = 1.0 / 30.0,
         min_dt_sec: float = 1e-4,
     ) -> None:
@@ -217,6 +222,42 @@ class PIDLaneController(DrivingController):
             )
         self._turn_coast_speed: float = coast_spd
 
+        if not isinstance(speed_profile_enabled, bool):
+            raise ConfigurationError("speed_profile_enabled must be a bool.")
+        self._speed_profile_enabled: bool = speed_profile_enabled
+        boost_spd = _validate_non_negative(straight_boost_speed, "straight_boost_speed")
+        if boost_spd > 100.0:
+            raise ConfigurationError(
+                f"straight_boost_speed must be in [0.0, 100.0], got {straight_boost_speed}."
+            )
+        self._straight_boost_speed: float = boost_spd
+        med_spd = _validate_non_negative(medium_cruise_speed, "medium_cruise_speed")
+        if med_spd > 100.0:
+            raise ConfigurationError(
+                f"medium_cruise_speed must be in [0.0, 100.0], got {medium_cruise_speed}."
+            )
+        self._medium_cruise_speed: float = med_spd
+        if (
+            isinstance(straight_boost_confirm_frames, bool)
+            or not isinstance(straight_boost_confirm_frames, int)
+            or straight_boost_confirm_frames < 1
+        ):
+            raise ConfigurationError(
+                "straight_boost_confirm_frames must be an int >= 1, "
+                f"got {straight_boost_confirm_frames}."
+            )
+        self._straight_boost_confirm_frames: int = straight_boost_confirm_frames
+        if (
+            isinstance(pre_corner_brake_frames, bool)
+            or not isinstance(pre_corner_brake_frames, int)
+            or not (0 <= pre_corner_brake_frames <= 5)
+        ):
+            raise ConfigurationError(
+                "pre_corner_brake_frames must be an int in [0, 5], "
+                f"got {pre_corner_brake_frames}."
+            )
+        self._pre_corner_brake_frames: int = pre_corner_brake_frames
+
         def_dt = _validate_non_negative(default_dt_sec, "default_dt_sec")
         min_dt = _validate_non_negative(min_dt_sec, "min_dt_sec")
         if def_dt <= 0.0 or min_dt <= 0.0:
@@ -231,6 +272,60 @@ class PIDLaneController(DrivingController):
         self._prev_wheel: float | None = None
         self._last_sharp_turn_wheel: float | None = None
         self._turn_coast_frames_remaining: int = 0
+        self._straight_confirm_count: int = 0
+        self._prev_speed: float = 0.0
+        self._brake_frames_remaining: int = 0
+        self._last_speed_zone: str = "off"
+
+    @property
+    def last_speed_zone(self) -> str:
+        """Most recent speed-profile zone (``'off'``, ``'boost'``, ``'medium'``, or ``'base'``)."""
+        return self._last_speed_zone
+
+    def configure_speed_profile(
+        self,
+        *,
+        enabled: bool | None = None,
+        straight_boost_speed: float | None = None,
+        medium_cruise_speed: float | None = None,
+        pre_corner_brake_frames: int | None = None,
+    ) -> None:
+        """Update opt-in 3-zone speed-profile settings live without touching steering."""
+        if enabled is not None:
+            if not isinstance(enabled, bool):
+                raise ConfigurationError("speed_profile_enabled must be a bool.")
+            if enabled != self._speed_profile_enabled:
+                self._straight_confirm_count = 0
+                self._brake_frames_remaining = 0
+                self._last_speed_zone = "base" if enabled else "off"
+            self._speed_profile_enabled = enabled
+        if straight_boost_speed is not None:
+            boost_spd = _validate_non_negative(straight_boost_speed, "straight_boost_speed")
+            if boost_spd > 100.0:
+                raise ConfigurationError(
+                    f"straight_boost_speed must be in [0.0, 100.0], got {straight_boost_speed}."
+                )
+            self._straight_boost_speed = boost_spd
+        if medium_cruise_speed is not None:
+            med_spd = _validate_non_negative(medium_cruise_speed, "medium_cruise_speed")
+            if med_spd > 100.0:
+                raise ConfigurationError(
+                    f"medium_cruise_speed must be in [0.0, 100.0], got {medium_cruise_speed}."
+                )
+            self._medium_cruise_speed = med_spd
+        if pre_corner_brake_frames is not None:
+            if (
+                isinstance(pre_corner_brake_frames, bool)
+                or not isinstance(pre_corner_brake_frames, int)
+                or not (0 <= pre_corner_brake_frames <= 5)
+            ):
+                raise ConfigurationError(
+                    "pre_corner_brake_frames must be an int in [0, 5], "
+                    f"got {pre_corner_brake_frames}."
+                )
+            self._pre_corner_brake_frames = pre_corner_brake_frames
+            if pre_corner_brake_frames == 0:
+                self._brake_frames_remaining = 0
 
     def reset(self) -> None:
         """Reset PID integral, derivative filter, steering smoother, and timestamp memory."""
@@ -241,6 +336,10 @@ class PIDLaneController(DrivingController):
         self._prev_wheel = None
         self._last_sharp_turn_wheel = None
         self._turn_coast_frames_remaining = 0
+        self._straight_confirm_count = 0
+        self._prev_speed = 0.0
+        self._brake_frames_remaining = 0
+        self._last_speed_zone = "base" if self._speed_profile_enabled else "off"
 
     def compute_command(
         self,
@@ -280,6 +379,10 @@ class PIDLaneController(DrivingController):
             self._prev_error = None
             self._filtered_derivative = 0.0
             self._prev_wheel = None
+            self._straight_confirm_count = 0
+            self._brake_frames_remaining = 0
+            self._prev_speed = 0.0
+            self._last_speed_zone = "base" if self._speed_profile_enabled else "off"
             if (
                 self._turn_coast_max_frames > 0
                 and self._last_sharp_turn_wheel is not None
@@ -467,21 +570,73 @@ class PIDLaneController(DrivingController):
                 self._last_sharp_turn_wheel = None
                 self._turn_coast_frames_remaining = 0
 
-        # Adaptive forward speed: full max_speed on straightaway, smooth slowdown on curves.
-        steering_effort = min(1.0, abs(wheel - 50.0) / 50.0)
-        effective_error = (
-            max(abs(error), abs(lane.lateral_offset))
-            if self._steering_speed_gain > 0.0
-            else abs(error)
-        )
-        penalty = (
-            self._error_speed_gain * effective_error
-            + self._curvature_speed_gain * abs(effective_curvature)
-            + self._steering_speed_gain * steering_effort
-            + self._turn_ahead_speed_gain * lane.turn_ahead_strength
-        )
-        speed_span = self._max_speed - self._min_speed
-        adaptive_speed = self._max_speed - min(1.0, penalty) * speed_span
+        # Adaptive forward speed: opt-in 3-zone speed profile when enabled,
+        # otherwise unchanged continuous adaptive speed formula.
+        if self._speed_profile_enabled:
+            d_fwd = lane.d_forward
+            bend = lane.bend_strength
+            abs_wheel_dev = abs(wheel - 50.0)
+            is_straight_frame = (
+                d_fwd is not None
+                and d_fwd >= 0.65
+                and abs(lane.lateral_offset) < 0.25
+                and abs_wheel_dev < 14.0
+                and bend is not None
+                and bend < 0.35
+            )
+            if is_straight_frame:
+                self._straight_confirm_count += 1
+            else:
+                self._straight_confirm_count = 0
+
+            needs_base_brake = (
+                d_fwd is None
+                or d_fwd < 0.50
+                or (bend is not None and bend >= 0.65)
+                or abs_wheel_dev >= 35.0
+            )
+            if needs_base_brake:
+                self._straight_confirm_count = 0
+                if (
+                    self._pre_corner_brake_frames > 0
+                    and self._prev_speed > 35.0
+                    and self._brake_frames_remaining == 0
+                ):
+                    self._brake_frames_remaining = self._pre_corner_brake_frames
+                if self._brake_frames_remaining > 0:
+                    self._brake_frames_remaining -= 1
+                    adaptive_speed = 0.0
+                else:
+                    adaptive_speed = self._min_speed
+                self._last_speed_zone = "base"
+            elif self._straight_confirm_count >= self._straight_boost_confirm_frames:
+                self._brake_frames_remaining = 0
+                adaptive_speed = max(self._min_speed, self._straight_boost_speed)
+                self._last_speed_zone = "boost"
+            else:
+                # Open/moderate curve (d_forward >= 0.50, bend < 0.65, |wheel-50| < 35):
+                # holds Medium Cruise (e.g. 26%) even when d_forward >= 0.65 & |wheel-50| = 18.
+                self._brake_frames_remaining = 0
+                adaptive_speed = max(self._min_speed, self._medium_cruise_speed)
+                self._last_speed_zone = "medium"
+            self._prev_speed = adaptive_speed
+        else:
+            steering_effort = min(1.0, abs(wheel - 50.0) / 50.0)
+            effective_error = (
+                max(abs(error), abs(lane.lateral_offset))
+                if self._steering_speed_gain > 0.0
+                else abs(error)
+            )
+            penalty = (
+                self._error_speed_gain * effective_error
+                + self._curvature_speed_gain * abs(effective_curvature)
+                + self._steering_speed_gain * steering_effort
+                + self._turn_ahead_speed_gain * lane.turn_ahead_strength
+            )
+            speed_span = self._max_speed - self._min_speed
+            adaptive_speed = self._max_speed - min(1.0, penalty) * speed_span
+            self._prev_speed = adaptive_speed
+            self._last_speed_zone = "off"
 
         return ControlCommand.clamped(
             wheel=wheel,

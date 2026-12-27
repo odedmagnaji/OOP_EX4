@@ -177,6 +177,8 @@ class LaneGeometry:
     turn_ahead_direction: float = 0.0
     turn_ahead_strength: float = 0.0
     surface_on_mat: bool = True
+    d_forward: float | None = None
+    bend_strength: float | None = None
 
     def __post_init__(self) -> None:
         center = _validate_point_array(
@@ -258,6 +260,30 @@ class LaneGeometry:
                 max_value=1.0,
             ),
         )
+        if self.d_forward is not None:
+            object.__setattr__(
+                self,
+                "d_forward",
+                _ensure_finite_float(
+                    self.d_forward,
+                    "d_forward",
+                    LaneDetectionError,
+                    min_value=0.0,
+                    max_value=1.0,
+                ),
+            )
+        if self.bend_strength is not None:
+            object.__setattr__(
+                self,
+                "bend_strength",
+                _ensure_finite_float(
+                    self.bend_strength,
+                    "bend_strength",
+                    LaneDetectionError,
+                    min_value=0.0,
+                    max_value=1.0,
+                ),
+            )
         if self.left_points is not None:
             object.__setattr__(
                 self,

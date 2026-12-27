@@ -434,6 +434,8 @@ class DrivableCorridorAnalyzer:
             turn_ahead_direction=ta_dir,
             turn_ahead_strength=ta_strength,
             surface_on_mat=surface_on_mat,
+            d_forward=d_forward_ratio,
+            bend_strength=bend_strength,
         )
         return CorridorResult(
             geometry=geometry,

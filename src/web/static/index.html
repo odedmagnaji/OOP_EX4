@@ -235,6 +235,7 @@
       <div class="metric"><div class="label">Speed</div><div id="mSpeed" class="val">0.0</div></div>
       <div class="metric"><div class="label">Recovery</div><div id="mRecovery" class="val">TRACKING</div></div>
       <div class="metric"><div class="label">Off-Track</div><div id="mOff" class="val">0</div></div>
+      <div class="metric"><div class="label">Zones (B/M/15/L)</div><div id="mZones" class="val">0/0/0/0%</div></div>
     </section>
 
     <div class="main-grid">
@@ -303,6 +304,26 @@
             <input id="reverseRecoveryCheck" type="checkbox" checked>
             <span>Reverse recovery (3-point turn, live)</span>
           </label>
+
+          <label class="checkbox-row">
+            <input id="speedProfileCheck" type="checkbox">
+            <span>3-Zone Speed Profile (Boost / Med / 15%)</span>
+          </label>
+
+          <div id="speedProfileControls" class="form-grid hidden">
+            <div class="field">
+              <label for="boostSpeedSlider">straight_boost_speed <span id="boostSpeedVal">45</span>%</label>
+              <input id="boostSpeedSlider" type="range" min="15" max="90" step="1" value="45">
+            </div>
+            <div class="field">
+              <label for="mediumSpeedSlider">medium_cruise_speed <span id="mediumSpeedVal">26</span>%</label>
+              <input id="mediumSpeedSlider" type="range" min="15" max="60" step="1" value="26">
+            </div>
+            <div class="field">
+              <label for="brakeFramesSlider">pre_corner_brake_frames (0=off) <span id="brakeFramesVal">0</span></label>
+              <input id="brakeFramesSlider" type="range" min="0" max="2" step="1" value="0">
+            </div>
+          </div>
         </div>
       </section>
     </div>
@@ -332,6 +353,14 @@
     const trimVal = el("trimVal");
     const recordCheck = el("recordCheck");
     const reverseRecoveryCheck = el("reverseRecoveryCheck");
+    const speedProfileCheck = el("speedProfileCheck");
+    const speedProfileControls = el("speedProfileControls");
+    const boostSpeedSlider = el("boostSpeedSlider");
+    const boostSpeedVal = el("boostSpeedVal");
+    const mediumSpeedSlider = el("mediumSpeedSlider");
+    const mediumSpeedVal = el("mediumSpeedVal");
+    const brakeFramesSlider = el("brakeFramesSlider");
+    const brakeFramesVal = el("brakeFramesVal");
     const streamImg = el("streamImg");
     const errorBanner = el("errorBanner");
     const previewBanner = el("previewBanner");
@@ -400,6 +429,11 @@
       const recPulses = Number(s.recovery_pulses || 0);
       el("mRecovery").textContent = recPulses > 0 ? `${recState} (${recPulses})` : recState;
       el("mOff").textContent = String(s.off_track_frames);
+      const zB = Math.round(Number(s.zone_boost_pct || 0));
+      const zM = Math.round(Number(s.zone_medium_pct || 0));
+      const z15 = Math.round(Number(s.zone_base_pct || 0));
+      const zL = Math.round(Number(s.zone_full_lock_pct || 0));
+      el("mZones").textContent = `${zB}/${zM}/${z15}/${zL}%`;
       const stopBanner = el("stopBanner");
       stopBanner.textContent = s.stop_reason ? `Session stopped: ${s.stop_reason}` : "";
       stopBanner.style.display = s.stop_reason ? "block" : "none";
@@ -425,6 +459,10 @@
           trim: Number(trimSlider.value),
           record: recordCheck.checked,
           reverse_recovery: reverseRecoveryCheck.checked,
+          speed_profile_enabled: speedProfileCheck.checked,
+          straight_boost_speed: Number(boostSpeedSlider.value),
+          medium_cruise_speed: Number(mediumSpeedSlider.value),
+          pre_corner_brake_frames: Number(brakeFramesSlider.value),
         });
         applyStatus(s);
       } catch (err) {
@@ -443,6 +481,10 @@
         trim: Number(trimSlider.value),
         record: recordCheck.checked,
         reverse_recovery: reverseRecoveryCheck.checked,
+        speed_profile_enabled: speedProfileCheck.checked,
+        straight_boost_speed: Number(boostSpeedSlider.value),
+        medium_cruise_speed: Number(mediumSpeedSlider.value),
+        pre_corner_brake_frames: Number(brakeFramesSlider.value),
         start_in_preview: Boolean(startInPreview),
       };
     }
@@ -514,6 +556,22 @@
     controllerSelect.addEventListener("change", pushLiveConfig);
     recordCheck.addEventListener("change", pushLiveConfig);
     reverseRecoveryCheck.addEventListener("change", pushLiveConfig);
+    speedProfileCheck.addEventListener("change", () => {
+      speedProfileControls.classList.toggle("hidden", !speedProfileCheck.checked);
+      pushLiveConfig();
+    });
+    boostSpeedSlider.addEventListener("input", () => {
+      boostSpeedVal.textContent = boostSpeedSlider.value;
+    });
+    boostSpeedSlider.addEventListener("change", pushLiveConfig);
+    mediumSpeedSlider.addEventListener("input", () => {
+      mediumSpeedVal.textContent = mediumSpeedSlider.value;
+    });
+    mediumSpeedSlider.addEventListener("change", pushLiveConfig);
+    brakeFramesSlider.addEventListener("input", () => {
+      brakeFramesVal.textContent = brakeFramesSlider.value;
+    });
+    brakeFramesSlider.addEventListener("change", pushLiveConfig);
     throttleSlider.addEventListener("input", () => {
       throttleVal.textContent = throttleSlider.value;
       constrainThrottleFloor();

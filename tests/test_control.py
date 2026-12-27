@@ -751,3 +751,137 @@ class TestPurePursuitController:
         )
         assert stopped_off_mat.wheel == pytest.approx(50.0)
         assert stopped_off_mat.speed == pytest.approx(0.0)
+
+    def test_speed_profile_off_by_default_has_zero_behavior_change(self) -> None:
+        """With speed_profile_enabled=False (default), corridor d_forward/bend_strength do not alter commands."""
+        from src.sim.presets import create_lab_pipeline
+
+        _, _, pid_a, _, _ = create_lab_pipeline((640, 360), use_blackhat_dark_filter=True)
+        _, _, pid_b, _, _ = create_lab_pipeline((640, 360), use_blackhat_dark_filter=True)
+        lane_plain = _make_lane(lateral_offset=0.08, heading_error_rad=0.05, confidence=0.95)
+        lane_with_corridor = LaneGeometry(
+            centerline_points=lane_plain.centerline_points,
+            poly_coeffs=lane_plain.poly_coeffs,
+            lateral_offset=lane_plain.lateral_offset,
+            heading_error_rad=lane_plain.heading_error_rad,
+            confidence=lane_plain.confidence,
+            d_forward=0.85,
+            bend_strength=0.10,
+        )
+        for i in range(5):
+            ca = pid_a.compute_command(lane_plain, frame_index=i, timestamp_sec=i * 0.04)
+            cb = pid_b.compute_command(
+                lane_with_corridor, frame_index=i, timestamp_sec=i * 0.04
+            )
+            assert cb.wheel == pytest.approx(ca.wheel)
+            assert cb.speed == pytest.approx(ca.speed)
+            assert pid_b.last_speed_zone == "off"
+
+    def test_speed_profile_3_zones_confirm_open_curve_medium_and_zero_frame_brake(
+        self,
+    ) -> None:
+        """Verify Boost after 3 straight frames (above max_speed=38), Medium on open curve, and 0-frame Base exit."""
+        from src.sim.presets import create_lab_pipeline
+
+        _, _, pid, _, _ = create_lab_pipeline((640, 360), use_blackhat_dark_filter=True)
+        pid.configure_speed_profile(
+            enabled=True,
+            straight_boost_speed=45.0,
+            medium_cruise_speed=26.0,
+            pre_corner_brake_frames=0,
+        )
+
+        def _geom(
+            *,
+            offset: float = 0.0,
+            heading: float = 0.0,
+            d_fwd: float = 0.80,
+            bend: float = 0.0,
+        ) -> LaneGeometry:
+            return LaneGeometry(
+                centerline_points=np.array([[120.0, 239.0], [120.0, 120.0]], dtype=np.float64),
+                poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
+                lateral_offset=offset,
+                heading_error_rad=heading,
+                confidence=0.95,
+                d_forward=d_fwd,
+                bend_strength=bend,
+            )
+
+        # Frames 0 & 1: straight, not yet 3 consecutive -> Medium Cruise (26%).
+        c0 = pid.compute_command(_geom(), frame_index=0, timestamp_sec=0.00)
+        c1 = pid.compute_command(_geom(), frame_index=1, timestamp_sec=0.04)
+        assert c0.speed == pytest.approx(26.0)
+        assert c1.speed == pytest.approx(26.0)
+        assert pid.last_speed_zone == "medium"
+
+        # Frame 2 (3rd consecutive straight frame): Straight Boost (45% > max_speed=38%!).
+        c2 = pid.compute_command(_geom(), frame_index=2, timestamp_sec=0.08)
+        assert c2.speed == pytest.approx(45.0)
+        assert pid.last_speed_zone == "boost"
+
+        # Open wide curve: d_forward >= 0.65 and bend < 0.65 with moderate steering
+        # (ramp 3 frames past max_wheel_delta=8.5 so |wheel - 50| reaches ~17..24, < 35)
+        # stays in Medium Cruise (26%) instead of dropping to 15%.
+        c_open = c2
+        for k in range(3):
+            c_open = pid.compute_command(
+                _geom(offset=0.55, heading=0.18, d_fwd=0.72, bend=0.20),
+                frame_index=3 + k,
+                timestamp_sec=(3 + k) * 0.04,
+            )
+            assert c_open.speed == pytest.approx(26.0)
+            assert pid.last_speed_zone == "medium"
+        assert 14.0 <= abs(c_open.wheel - 50.0) < 35.0
+
+        # Re-enter Boost (3 straight frames after wheel settles back near 50), then hit
+        # a sudden wall (d_forward < 0.50): must drop to Base 15% in 0 frames!
+        t_idx = 6
+        c_b = c_open
+        for _ in range(8):
+            c_b = pid.compute_command(
+                _geom(), frame_index=t_idx, timestamp_sec=t_idx * 0.04
+            )
+            t_idx += 1
+        assert c_b.speed == pytest.approx(45.0)
+        c_wall = pid.compute_command(
+            _geom(d_fwd=0.45, bend=0.10), frame_index=t_idx, timestamp_sec=t_idx * 0.04
+        )
+        t_idx += 1
+        assert c_wall.speed == pytest.approx(15.0)
+        assert pid.last_speed_zone == "base"
+
+        # Also check 0-frame exit on bend_strength >= 0.65.
+        for _ in range(3):
+            pid.compute_command(_geom(), frame_index=t_idx, timestamp_sec=t_idx * 0.04)
+            t_idx += 1
+        c_bend = pid.compute_command(
+            _geom(d_fwd=0.75, bend=0.70), frame_index=t_idx, timestamp_sec=t_idx * 0.04
+        )
+        t_idx += 1
+        assert c_bend.speed == pytest.approx(15.0)
+        assert pid.last_speed_zone == "base"
+
+        # Optional pre_corner_brake_frames=2 emits 0% for 2 frames on sharp drop from >35%.
+        pid.configure_speed_profile(pre_corner_brake_frames=2)
+        c_fast = c_bend
+        for _ in range(3):
+            c_fast = pid.compute_command(
+                _geom(), frame_index=t_idx, timestamp_sec=t_idx * 0.04
+            )
+            t_idx += 1
+        assert c_fast.speed == pytest.approx(45.0)
+        c_brk1 = pid.compute_command(
+            _geom(d_fwd=0.40), frame_index=t_idx, timestamp_sec=t_idx * 0.04
+        )
+        t_idx += 1
+        c_brk2 = pid.compute_command(
+            _geom(d_fwd=0.40), frame_index=t_idx, timestamp_sec=t_idx * 0.04
+        )
+        t_idx += 1
+        c_after = pid.compute_command(
+            _geom(d_fwd=0.40), frame_index=t_idx, timestamp_sec=t_idx * 0.04
+        )
+        assert c_brk1.speed == pytest.approx(0.0)
+        assert c_brk2.speed == pytest.approx(0.0)
+        assert c_after.speed == pytest.approx(15.0)

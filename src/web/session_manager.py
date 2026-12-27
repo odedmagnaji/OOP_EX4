@@ -11,6 +11,7 @@ import time
 
 import numpy as np
 
+from src.control.pid import PIDLaneController
 from src.control.pure_pursuit import PurePursuitController
 from src.control.recovery import (
     RecoveryState,
@@ -34,10 +35,15 @@ from src.sim.simulator import FPVSimulator
 from src.sim.track import RaceTrackMap
 from src.web.models import (
     ControllerName,
+    MAX_BOOST_SPEED_PCT,
     MAX_FORWARD_THROTTLE_LIMIT,
+    MAX_MEDIUM_SPEED_PCT,
+    MAX_PRE_CORNER_BRAKE_FRAMES,
     MAX_THROTTLE_LIMIT,
     MAX_TRIM_LIMIT,
+    MIN_BOOST_SPEED_PCT,
     MIN_FORWARD_THROTTLE_LIMIT,
+    MIN_MEDIUM_SPEED_PCT,
     MIN_THROTTLE_LIMIT,
     MIN_TRIM_LIMIT,
     RecordingItem,
@@ -148,6 +154,11 @@ class PipelineManager:
         self._laps_completed: int = 0
         self._recovery_state: str = RecoveryState.TRACKING.value
         self._recovery_pulses: int = 0
+        self._zone_total_frames: int = 0
+        self._zone_boost_frames: int = 0
+        self._zone_medium_frames: int = 0
+        self._zone_base_frames: int = 0
+        self._zone_full_lock_frames: int = 0
 
         self._frame_seq: int = 0
         self._latest_overlay: np.ndarray | None = None
@@ -158,6 +169,7 @@ class PipelineManager:
         self._active_engine: RaceEngine | None = None
 
         self._active_controller: LiveSwitchableController | None = None
+        self._active_pid_controller: PIDLaneController | None = None
         self._active_recovery: ReverseRecoveryController | None = None
         self._active_armable_controller: ArmableController | None = None
         self._active_armable_actuator: ArmableActuator | None = None
@@ -187,6 +199,8 @@ class PipelineManager:
                 if self._drive_started_mono is not None and self._state == "RUNNING"
                 else self._drive_elapsed_sec
             )
+            z_total = max(1, self._zone_total_frames)
+            z_scale = 100.0 / float(z_total) if self._zone_total_frames > 0 else 0.0
             return SessionStatus(
                 state=self._state,
                 motors_armed=self._motors_armed,
@@ -217,6 +231,14 @@ class PipelineManager:
                 recording_dir=self._recording_dir,
                 drive_elapsed_sec=drive_elapsed,
                 max_drive_duration_sec=self._config.max_drive_duration_sec,
+                speed_profile_enabled=self._config.speed_profile_enabled,
+                straight_boost_speed=self._config.straight_boost_speed,
+                medium_cruise_speed=self._config.medium_cruise_speed,
+                pre_corner_brake_frames=self._config.pre_corner_brake_frames,
+                zone_boost_pct=self._zone_boost_frames * z_scale,
+                zone_medium_pct=self._zone_medium_frames * z_scale,
+                zone_base_pct=self._zone_base_frames * z_scale,
+                zone_full_lock_pct=self._zone_full_lock_frames * z_scale,
             )
 
     def _encode_latest_jpeg_unlocked(self, seq: int, overlay: np.ndarray | None) -> bytes | None:
@@ -274,6 +296,10 @@ class PipelineManager:
                 pace_realtime=config.pace_realtime,
                 start_in_preview=config.start_in_preview,
                 max_drive_duration_sec=config.max_drive_duration_sec,
+                speed_profile_enabled=config.speed_profile_enabled,
+                straight_boost_speed=config.straight_boost_speed,
+                medium_cruise_speed=config.medium_cruise_speed,
+                pre_corner_brake_frames=config.pre_corner_brake_frames,
             )
 
         self.stop()
@@ -303,6 +329,11 @@ class PipelineManager:
             self._laps_completed = 0
             self._recovery_state = RecoveryState.TRACKING.value
             self._recovery_pulses = 0
+            self._zone_total_frames = 0
+            self._zone_boost_frames = 0
+            self._zone_medium_frames = 0
+            self._zone_base_frames = 0
+            self._zone_full_lock_frames = 0
             self._stop_event.clear()
 
             worker = threading.Thread(
@@ -335,6 +366,11 @@ class PipelineManager:
             self._drive_elapsed_sec = 0.0
             self._recovery_state = RecoveryState.TRACKING.value
             self._recovery_pulses = 0
+            self._zone_total_frames = 0
+            self._zone_boost_frames = 0
+            self._zone_medium_frames = 0
+            self._zone_base_frames = 0
+            self._zone_full_lock_frames = 0
             armable_ctrl = self._active_armable_controller
             armable_act = self._active_armable_actuator
             active_rec = self._active_recorder
@@ -373,6 +409,11 @@ class PipelineManager:
             self._wheel = 50.0
             self._recovery_state = RecoveryState.TRACKING.value
             self._recovery_pulses = 0
+            self._zone_total_frames = 0
+            self._zone_boost_frames = 0
+            self._zone_medium_frames = 0
+            self._zone_base_frames = 0
+            self._zone_full_lock_frames = 0
             armable_ctrl = self._active_armable_controller
             armable_act = self._active_armable_actuator
             active_rec = self._active_recorder
@@ -442,6 +483,10 @@ class PipelineManager:
         trim: int | None = None,
         record: bool | None = None,
         reverse_recovery: bool | None = None,
+        speed_profile_enabled: bool | None = None,
+        straight_boost_speed: int | None = None,
+        medium_cruise_speed: int | None = None,
+        pre_corner_brake_frames: int | None = None,
     ) -> SessionStatus:
         """Apply live tuning updates without restarting the active pipeline."""
         with self._lock:
@@ -489,6 +534,43 @@ class PipelineManager:
             new_reverse_recovery = (
                 cfg.reverse_recovery if reverse_recovery is None else reverse_recovery
             )
+            if speed_profile_enabled is not None and not isinstance(speed_profile_enabled, bool):
+                raise ConfigurationError("speed_profile_enabled must be a bool.")
+            new_speed_profile_enabled = (
+                cfg.speed_profile_enabled
+                if speed_profile_enabled is None
+                else speed_profile_enabled
+            )
+            new_straight_boost_speed = (
+                cfg.straight_boost_speed
+                if straight_boost_speed is None
+                else validate_int_bounds(
+                    straight_boost_speed,
+                    "straight_boost_speed",
+                    min_value=MIN_BOOST_SPEED_PCT,
+                    max_value=MAX_BOOST_SPEED_PCT,
+                )
+            )
+            new_medium_cruise_speed = (
+                cfg.medium_cruise_speed
+                if medium_cruise_speed is None
+                else validate_int_bounds(
+                    medium_cruise_speed,
+                    "medium_cruise_speed",
+                    min_value=MIN_MEDIUM_SPEED_PCT,
+                    max_value=MAX_MEDIUM_SPEED_PCT,
+                )
+            )
+            new_pre_corner_brake_frames = (
+                cfg.pre_corner_brake_frames
+                if pre_corner_brake_frames is None
+                else validate_int_bounds(
+                    pre_corner_brake_frames,
+                    "pre_corner_brake_frames",
+                    min_value=0,
+                    max_value=MAX_PRE_CORNER_BRAKE_FRAMES,
+                )
+            )
 
             updated = SessionConfig(
                 mode=cfg.mode,
@@ -506,16 +588,41 @@ class PipelineManager:
                 pace_realtime=cfg.pace_realtime,
                 start_in_preview=cfg.start_in_preview,
                 max_drive_duration_sec=cfg.max_drive_duration_sec,
+                speed_profile_enabled=new_speed_profile_enabled,
+                straight_boost_speed=new_straight_boost_speed,
+                medium_cruise_speed=new_medium_cruise_speed,
+                pre_corner_brake_frames=new_pre_corner_brake_frames,
             )
             self._config = updated
             armed_now = self._motors_armed
             active_ctrl = self._active_controller
+            active_pid = self._active_pid_controller
             active_recovery = self._active_recovery
             active_act = self._active_actuator
             active_rec = self._active_recorder
 
         if active_ctrl is not None and controller is not None:
             active_ctrl.set_active(new_controller)
+        if active_pid is not None and (
+            speed_profile_enabled is not None
+            or straight_boost_speed is not None
+            or medium_cruise_speed is not None
+            or pre_corner_brake_frames is not None
+        ):
+            active_pid.configure_speed_profile(
+                enabled=speed_profile_enabled,
+                straight_boost_speed=(
+                    float(new_straight_boost_speed)
+                    if straight_boost_speed is not None
+                    else None
+                ),
+                medium_cruise_speed=(
+                    float(new_medium_cruise_speed)
+                    if medium_cruise_speed is not None
+                    else None
+                ),
+                pre_corner_brake_frames=pre_corner_brake_frames,
+            )
         if active_recovery is not None and reverse_recovery is not None:
             active_recovery.set_enabled(new_reverse_recovery)
         if active_act is not None and (
@@ -654,6 +761,12 @@ class PipelineManager:
                 max_speed=profile.max_speed,
                 curvature_speed_gain=0.35,
             )
+            pid_ctrl.configure_speed_profile(
+                enabled=config.speed_profile_enabled,
+                straight_boost_speed=float(config.straight_boost_speed),
+                medium_cruise_speed=float(config.medium_cruise_speed),
+                pre_corner_brake_frames=config.pre_corner_brake_frames,
+            )
             switchable = LiveSwitchableController(
                 pid_controller=pid_ctrl,
                 pure_pursuit_controller=pure_pursuit,
@@ -703,6 +816,7 @@ class PipelineManager:
                     on_dir_change=self._on_recording_dir_change,
                 )
                 self._active_controller = switchable
+                self._active_pid_controller = pid_ctrl
                 self._active_recovery = recovery
                 self._active_armable_controller = armable_controller
                 self._active_armable_actuator = armable_actuator
@@ -806,6 +920,7 @@ class PipelineManager:
                     pass
             with self._lock:
                 self._active_controller = None
+                self._active_pid_controller = None
                 self._active_recovery = None
                 self._active_armable_controller = None
                 self._active_armable_actuator = None
@@ -859,6 +974,32 @@ class PipelineManager:
                 self._confidence = lane.confidence
             self._wheel = command.wheel
             self._speed = command.speed
+            if self._state == "RUNNING" and self._motors_armed:
+                self._zone_total_frames += 1
+                if command.wheel <= 2.0 or command.wheel >= 98.0:
+                    self._zone_full_lock_frames += 1
+                pid_zone = (
+                    self._active_pid_controller.last_speed_zone
+                    if (
+                        self._active_pid_controller is not None
+                        and self._config.speed_profile_enabled
+                        and self._config.controller == "pid"
+                        and command.speed >= 0.0
+                    )
+                    else "off"
+                )
+                if pid_zone == "boost":
+                    self._zone_boost_frames += 1
+                elif pid_zone == "medium":
+                    self._zone_medium_frames += 1
+                elif pid_zone == "base":
+                    self._zone_base_frames += 1
+                elif command.speed >= 30.0:
+                    self._zone_boost_frames += 1
+                elif command.speed > 16.0:
+                    self._zone_medium_frames += 1
+                elif command.speed >= 0.0:
+                    self._zone_base_frames += 1
             if self._active_recovery is not None:
                 self._recovery_state = self._active_recovery.state.value
                 self._recovery_pulses = self._active_recovery.pulses_used

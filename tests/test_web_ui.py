@@ -654,3 +654,68 @@ def test_60s_drive_timer_does_not_run_in_preview_and_auto_stops_on_drive_limit(
     finally:
         manager.stop()
 
+
+def test_speed_profile_api_defaults_off_live_toggle_zone_stats_and_csv_schema_unchanged(
+    tmp_path: Path,
+) -> None:
+    """Speed profile defaults OFF in Web UI/API, updates live, reports zone stats, and preserves telemetry.csv schema."""
+    import csv
+
+    manager = PipelineManager(
+        outputs_root=tmp_path,
+        live_source_factory=lambda _cfg: _FakeLaneFrameSource(),
+        live_actuator_factory=lambda _cfg: _FakeRCActuator(TechFPVCarConfig()),
+    )
+    app = create_app(manager)
+    with TestClient(app) as client:
+        init_st = client.get("/api/status").json()
+        assert init_st["speed_profile_enabled"] is False
+        assert init_st["straight_boost_speed"] == 45
+        assert init_st["medium_cruise_speed"] == 26
+        assert init_st["pre_corner_brake_frames"] == 0
+
+        res = client.post(
+            "/api/start",
+            json={
+                "mode": "live",
+                "record": True,
+                "start_in_preview": False,
+                "speed_profile_enabled": False,
+            },
+        )
+        assert res.status_code == 200
+        assert _wait_until(lambda: client.get("/api/status").json()["frame_index"] >= 5)
+
+        cfg_res = client.post(
+            "/api/config",
+            json={
+                "speed_profile_enabled": True,
+                "straight_boost_speed": 52,
+                "medium_cruise_speed": 28,
+                "pre_corner_brake_frames": 1,
+            },
+        )
+        assert cfg_res.status_code == 200
+        updated = cfg_res.json()
+        assert updated["speed_profile_enabled"] is True
+        assert updated["straight_boost_speed"] == 52
+        assert updated["medium_cruise_speed"] == 28
+        assert updated["pre_corner_brake_frames"] == 1
+
+        assert _wait_until(lambda: client.get("/api/status").json()["frame_index"] >= 12)
+        st_mid = client.get("/api/status").json()
+        zone_sum = (
+            st_mid["zone_boost_pct"]
+            + st_mid["zone_medium_pct"]
+            + st_mid["zone_base_pct"]
+        )
+        assert zone_sum >= 95.0
+        assert 0.0 <= st_mid["zone_full_lock_pct"] <= 100.0
+
+        client.post("/api/stop")
+        csv_files = list((tmp_path / "runs").glob("*/telemetry.csv"))
+        assert len(csv_files) == 1
+        with csv_files[0].open("r", encoding="utf-8") as fh:
+            header = next(csv.reader(fh))
+        assert header == ["time", "frame", "wheel", "speed"]
+
