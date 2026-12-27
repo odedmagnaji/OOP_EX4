@@ -10,7 +10,7 @@ The system operates **without a human in the loop**: the computer processes inco
 ## Project Scope & Architecture
 1. **Real-Time FPV Perception & Overlay (`src/vision/`, `src/geom/`)**
    - Vectorized NumPy/OpenCV perspective warp (Bird's-Eye View) and `dark_on_light` / `light_on_dark` lane segmentation.
-   - **Live 2D Drivable Corridor (`DrivableCorridorAnalyzer`)**: operates on a `120×120` BEV grid (`~8–10 ms/frame` end-to-end) using a watertight solid-wall mask, Monotone Upward corridor expansion, Distance Transform, dashed-line centering magnet, blue/purple headlight LED glare filtering, quadratic wall repulsion, Out-In-Out wide hairpin entry, and mid-hairpin Turn Commitment (anti-flip).
+   - **Live 2D Drivable Corridor (`DrivableCorridorAnalyzer`)**: operates on a `120×120` BEV grid (`~8–10 ms/frame` end-to-end) using a watertight solid-wall mask (`>= 58 px` continuous borders with `5×5` marking-halo exclusion so dashes never become walls), Monotone Upward corridor expansion, Distance Transform, dashed-line centering magnet, blue/purple headlight LED glare filtering, quadratic wall repulsion, near-to-mid lookahead (`20–42 px`), and early upper-corridor bend braking.
    - **Visual Overlay (`FPVOverlayRenderer`)**: draws the yellow centerline, corridor edges/target (live mode), `Wheel` (`0%–100%`, `50%` straight, `>50%` right, `<50%` left), `Speed` (`0%–100%`), FPS/latency HUD, and a **60-second Drive countdown timer**.
 2. **Physics & Visual FPV Simulation (`src/sim/`)**
    - Vectorized FPV simulator (`FPVCameraRenderer`, `FPVSimulator`, `RaceTrackMap`) modeled after the physical TechFPV car (`4.4 cm` wheelbase, `19°` max steering, `R_min ≈ 13 cm`) and indoor lab mat tracks (`lab_pink`, `lab_white_1`, `lab_white_2`).
@@ -49,7 +49,7 @@ OOP_EX4/
 │   ├── io/                        # Low-latency RTSP/video source, TechFPV UDP (40 Hz), recorder
 │   ├── engine/                    # AutonomousRaceEngine real-time control loop
 │   └── web/                       # FastAPI server, session manager, mobile web UI
-├── tests/                         # 346 automated pytest unit & integration tests
+├── tests/                         # 347 automated pytest unit & integration tests
 ├── pyproject.toml
 └── README.md
 ```
@@ -105,14 +105,14 @@ python scripts/benchmark_controllers.py
 
 *On the standard FPV closed-circuit simulation (`tests/test_sim.py`), both `PID` and `Pure Pursuit` complete a full autonomous lap in **under 60 seconds with 0 off-track frames**.*
 
-*Key takeaway from the latency stress benchmark:* tight `19°` lab hairpins under `150–200 ms` hardware delay cause standard centerline PID to cut/exit borders, which directly motivated our live-mode **2D Drivable Corridor + Early Upper-Bend Braking + Out-In-Out Wide Entry + Turn Commitment (Anti-Flip)** pipeline.
+*Key takeaway from the latency stress benchmark:* tight `19°` lab hairpins under `150–200 ms` hardware delay cause standard centerline PID to cut/exit borders, which directly motivated our live-mode **2D Drivable Corridor + Early Upper-Bend Braking + Near-Mid Lookahead + Calmed Steering Gains** pipeline.
 
 ---
 
 ## Testing Strategy
 Verification follows a 4-layer automated and empirical testing strategy:
 
-1. **Unit Tests (`tests/`)**: isolated validation of domain models, custom exceptions, perspective geometry, bicycle kinematics, blackhat/glare filtering, 2D corridor mechanics (pinhole leak sealing, monotone upward expansion, dashed-line magnet, turn-commitment anti-flip, wide entry), PID/Pure Pursuit controllers, reverse recovery, and TechFPV UDP packet encoding.
+1. **Unit Tests (`tests/`)**: isolated validation of domain models, custom exceptions, perspective geometry, bicycle kinematics, blackhat/glare filtering, 2D corridor mechanics (pinhole leak sealing, monotone upward expansion, marking-halo exclusion so dashes never become walls, dashed-line anchor, quadratic wall repulsion, off-mat floor rejection), PID/Pure Pursuit controllers, reverse recovery, and TechFPV UDP packet encoding.
 2. **Simulation & Integration Regression (`test_sim.py`, `test_lab_tracks.py`, `test_web_ui.py`)**: deterministic closed-loop autonomous laps (`< 60s`, zero off-track), 60-second drive timer enforcement, FastAPI Web UI lifecycle, and recording finalization.
 3. **Offline Video Replay**: deterministic frame-by-frame replay of real recorded RC car videos (`original.mp4`) through the exact live pipeline to verify steering/braking decisions and measure per-frame latency before touching hardware.
 4. **Hardware-in-the-Loop Live Track Testing**: iterative real-world runs on lab white/pink tracks and home test tracks with full telemetry/overlay inspection.
@@ -122,15 +122,18 @@ Run the full verification suite:
 python -m compileall -q src tests
 pytest -v
 ```
-Current status: **346 passed** (zero failures).
+Current status: **347 passed** (zero failures).
 
 ---
 
 ## Framework Results & Conclusion
-- **Real-Time Laptop Performance**: event-driven, zero-queue FFmpeg RTSP ingestion (`bufsize=0`) paired with the `120×120` 2D corridor analyzer runs at **`~8–10 ms/frame`** (sustaining **`25–31 FPS`** live with **`40 Hz`** UDP command updates).
-- **Hardware & Latency Insights**: end-to-end physical latency is `~168 ms` (p50) / `196 ms` (p95), of which `~85–90%` (`~140–160 ms`) is fixed inside the car's Wi-Fi/H.264 hardware encoder (`1280×720 @ 25 FPS`). Raising the live ROI closer to the true horizon (`roi_top = 0.51`), cutting bottom LED glare (`roi_bottom = 0.90`), braking early on upper-corridor bends, and locking turn commitment directly compensate for this hardware delay and the car's `~13 cm` minimum turning radius.
+- **Real-Time Laptop Performance**: event-driven, zero-queue FFmpeg RTSP ingestion (`bufsize=0`) paired with the `120×120` 2D corridor analyzer runs at **`~8.4 ms/frame`** (`p95 < 10 ms`), sustaining **`22–30 FPS`** live with **`40 Hz`** UDP command updates.
+- **Hardware & Latency Insights**: end-to-end physical latency is `~168 ms` (p50) / `196 ms` (p95), of which `~85–90%` (`~140–160 ms`) is fixed inside the car's Wi-Fi/H.264 hardware encoder (`1280×720 @ 25 FPS`). Keeping the live ROI cleanly below the lab horizon (`roi_top = 0.58`, `roi_bottom = 0.95`), excluding anti-aliased marking halos from `off_mat`, focusing steering lookahead on the near-to-mid field (`20–42 px`), calming live steering gains (`corner_heading_boost = 1.55`, `turn_ahead_gain = 30.0`), and braking early on upper-corridor bends compensate effectively for this hardware delay and the car's `~13 cm` minimum turning radius.
 - **Simulation Readiness**: full autonomous laps completed under 60 seconds with zero off-track frames and full automated artifact recording (`original.mp4`, `overlay.mp4`, `telemetry.csv`).
-- **Live Lab Race Recordings & Class Demo** *(in progress — to be updated after university lab practice & class demo)*:
-  - White track best 60s run: *TBD (links to `original.mp4`, `overlay.mp4`, `telemetry.csv`)*
-  - Pink track best 60s run: *TBD (links to `original.mp4`, `overlay.mp4`, `telemetry.csv`)*
-  - In-class recorded demo: *TBD*
+- **Live Lab Race Results & Recordings**:
+  - **White track (verified 60.00 s autonomous run — `run_20261227_124157_029`, baseline commit `d2c3d15`)**:
+    - **Completed laps**: **3 full laps + ~60% of lap 4** (~`16 s/lap`) in **`60.00 s`** (clean automatic stop at 60 s).
+    - **Lane keeping**: **0 off-track excursions**, **0 stops** (`1,317` recorded frames, `21.9` effective FPS, `mean speed = 16.5%`, `max speed = 37.4%`).
+    - **Top-down video**: [IMG_0995.MOV (Google Drive)](https://drive.google.com/file/d/1HtqSUUPUB6ZRw0vBVDab2Ks-ZweJxsRV/view?usp=drivesdk) *(local artifacts `original.mp4`, `overlay.mp4`, and `telemetry.csv` recorded in `outputs/runs/run_20261227_124157_029/`)*.
+  - **Pink track best 60 s run**: *in progress — next lab test*
+  - **In-class recorded demo**: *TBD*
