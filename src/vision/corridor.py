@@ -362,6 +362,21 @@ class DrivableCorridorAnalyzer:
             ta_dir = 0.0
             ta_strength = 0.0
 
+        # One-sided empty-margin guard: if the corridor has no near-mid dashes
+        # and only ONE flanking solid border (e.g. sitting on the empty outer
+        # margin beside the track), prevent blind acceleration (hold 15% speed)
+        # and nudge gently back toward the side with the real track border.
+        if (
+            outside_dash_dir == 0.0
+            and near_mid_dash_px < 15
+            and ((left_flanks < 2) ^ (right_flanks < 2))
+        ):
+            border_side = 1.0 if right_flanks >= 2 else -1.0
+            lateral_offset = float(
+                np.clip(lateral_offset + 0.25 * border_side, -1.0, 1.0)
+            )
+            ta_strength = max(ta_strength, 0.85)
+
         # Empty-bristol guard: if the flooded region has no dashes inside while a
         # clear dashed centerline runs immediately outside one border wall, slow to
         # minimum speed and steer back toward the real track instead of accelerating.

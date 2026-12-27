@@ -375,12 +375,13 @@ def test_overlay_renderer_renders_reverse_hud_without_mutating_input() -> None:
 
 
 def test_live_gentle_recovery_ignores_brief_dropouts_and_issues_slow_short_pulse() -> None:
-    """live_gentle profile ignores 1 lost frame, then issues slow (32%) short (0.50s) opposite reverse."""
+    """live_gentle profile ignores 1 lost frame, uses 20-frame memory, and issues a snappy 0.32s reverse."""
     cfg = ReverseRecoveryConfig.live_gentle()
     assert cfg.lost_debounce_frames == 2
     assert cfg.reverse_speed == 32.0
-    assert cfg.pulse_duration_sec == 0.50
-    assert cfg.min_pulse_duration_sec == 0.25
+    assert cfg.pulse_duration_sec == 0.32
+    assert cfg.min_pulse_duration_sec == 0.16
+    assert cfg.direction_window_frames == 20
 
     inner = _StubController(wheel=90.0, speed=15.0)
     ctrl = ReverseRecoveryController(inner, config=cfg, enabled=True)
@@ -402,10 +403,10 @@ def test_live_gentle_recovery_ignores_brief_dropouts_and_issues_slow_short_pulse
     assert rev.speed == -32.0
     assert ctrl.state is RecoveryState.RECOVERING
 
-    # Still reversing at 0.42s (pulse_duration_sec=0.50s), then ends cleanly at 0.52s.
-    mid_cmd = ctrl.compute_command(_lost_lane(), frame_index=18, timestamp_sec=5 * 0.04 + 0.42)
+    # Still reversing at 0.24s (pulse_duration_sec=0.32s), then ends cleanly at 0.34s.
+    mid_cmd = ctrl.compute_command(_lost_lane(), frame_index=12, timestamp_sec=5 * 0.04 + 0.24)
     assert mid_cmd.is_reverse
-    end_cmd = ctrl.compute_command(_lost_lane(), frame_index=20, timestamp_sec=5 * 0.04 + 0.52)
+    end_cmd = ctrl.compute_command(_lost_lane(), frame_index=15, timestamp_sec=5 * 0.04 + 0.34)
     assert not end_cmd.is_reverse
     assert end_cmd.speed == 0.0
 

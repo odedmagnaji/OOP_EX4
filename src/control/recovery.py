@@ -250,17 +250,20 @@ class ReverseRecoveryConfig:
     def live_gentle(cls) -> ReverseRecoveryConfig:
         """Return a gentle, short-pulse live safety-net profile.
 
-        Ignores single-frame dropouts (``lost_debounce_frames=2``), then issues
-        a slow (``32%``), brief (``0.50s``) opposite-steered reverse pulse
-        before the front wheels cross the outer border on tight hairpins.
+        Ignores single-frame dropouts (``lost_debounce_frames=2``), uses a
+        20-frame turn-direction window so 1-2 noisy frames never flip reverse
+        steering, and issues a snappy (``0.32s``) slow (``32%``) opposite-steered
+        reverse pulse to rotate the nose inside tight hairpins without backing
+        too far up.
         """
         return cls(
             lost_debounce_frames=2,
-            pulse_duration_sec=0.50,
-            min_pulse_duration_sec=0.25,
+            pulse_duration_sec=0.32,
+            min_pulse_duration_sec=0.16,
             reverse_speed=32.0,
             centered_reverse_speed=24.0,
             reverse_steering_offset=50.0,
+            direction_window_frames=20,
             max_consecutive_pulses=3,
             reacquire_confirm_frames=2,
         )

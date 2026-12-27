@@ -481,6 +481,28 @@ def test_head_on_outer_wall_stops_early_even_with_nearby_dashes() -> None:
     assert res.geometry.confidence == 0.0
 
 
+def test_one_sided_empty_margin_caps_speed_and_nudges_toward_border() -> None:
+    """Empty margin with no dashes and a solid border on ONLY one side holds 15% speed and nudges toward border."""
+    from src.sim.presets import create_lab_pipeline
+
+    analyzer = DrivableCorridorAnalyzer()
+    _, _, live_pid, _, _ = create_lab_pipeline((640, 360), use_blackhat_dark_filter=True)
+    pink_bgr = np.full((240, 240, 3), (175, 130, 195), dtype=np.uint8)
+    valid = np.ones((240, 240), dtype=bool)
+    # Solid outer track border ONLY on the right (x=170); out-of-FOV edge on far left
+    # with empty pink margin between them and zero dashes (matches 151051 00:47.5/00:50.0).
+    valid[:, :45] = False
+    bin_margin = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_margin, (170, 10), (170, 239), 255, thickness=6)
+
+    res = analyzer.analyze(bin_margin, pink_bgr, valid, dark_floor_gray_max=120.0)
+    cmd = live_pid.compute_command(res.geometry, frame_index=0, timestamp_sec=0.0)
+    assert res.geometry.confidence > 0.30
+    assert res.geometry.turn_ahead_strength >= 0.85
+    assert cmd.speed <= 16.0
+
+
+
 
 
 
