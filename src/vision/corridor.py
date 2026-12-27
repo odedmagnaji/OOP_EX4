@@ -272,30 +272,7 @@ class DrivableCorridorAnalyzer:
             corridor_s, score_map
         )
         combined_strength = max(slowdown_strength, bend_strength)
-
-        # Out-In-Out wide entry on sharp hairpin approach: while still on the
-        # straight well before turn-in (d_forward >= 0.72), slow down immediately
-        # and gently shift toward the OUTSIDE of the upcoming bend (strictly bounded
-        # by outer wall clearance) so the car clears R_min (~13 cm) without reverse.
-        wide_entry_active = (
-            bend_strength >= 0.45
-            and abs(bend_dir) >= 0.35
-            and d_forward_ratio >= 0.72
-            and outside_dash_dir == 0.0
-        )
-        if wide_entry_active:
-            out_sign = -math.copysign(1.0, bend_dir)
-            outer_clear = left_clear if out_sign < 0.0 else right_clear
-            safe_margin = self._wall_margin_px + 6.0
-            if outer_clear > safe_margin:
-                clear_scale = float(
-                    np.clip((outer_clear - safe_margin) / 14.0, 0.0, 1.0)
-                )
-                out_bias = out_sign * 0.22 * bend_strength * clear_scale
-                lateral_offset = float(np.clip(lateral_offset + out_bias, -1.0, 1.0))
-            ta_dir = 0.0
-            ta_strength = combined_strength
-        elif combined_strength >= 0.20:
+        if combined_strength >= 0.20:
             if bend_strength > slowdown_strength and abs(bend_dir) >= 0.20:
                 # Upper-corridor bend primarily slows the car early with only a
                 # gentle pre-turn hint so far-field noise never triggers full-lock zigzag.

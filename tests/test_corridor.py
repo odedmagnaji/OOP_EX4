@@ -313,13 +313,12 @@ def test_dash_with_antialiased_grey_fringe_never_becomes_solid_wall() -> None:
     assert abs(res.geometry.lateral_offset) < 0.15
 
 
-def test_out_in_out_wide_entry_biases_outside_on_hairpin_approach() -> None:
-    """Approaching a distant sharp right bend (d_forward >= 0.72) slows down and biases outside."""
+def test_hairpin_approach_slows_early_without_counter_steering_outside() -> None:
+    """Approaching a distant sharp right bend slows early without counter-steering left."""
     analyzer = DrivableCorridorAnalyzer()
     bgr, valid = _white_bev()
 
-    # Straight lower corridor (x=62..178) curving sharply right in the very top
-    # band so straight-ahead clearance stays >= 0.72 (far approach phase).
+    # Straight lower corridor (x=62..178) curving sharply right in the very top band.
     bin_img = np.zeros((240, 240), dtype=np.uint8)
     left_pts = np.array(
         [[62, 239], [62, 95], [90, 55], [148, 28], [220, 12]], dtype=np.int32
@@ -334,9 +333,9 @@ def test_out_in_out_wide_entry_biases_outside_on_hairpin_approach() -> None:
     assert res.geometry.confidence > 0.4
     assert res.d_forward_ratio >= 0.72
     assert res.geometry.turn_ahead_strength >= 0.45
-    # Wide entry should avoid steering into the inside right wall too early.
-    assert res.geometry.turn_ahead_direction == 0.0
-    assert res.geometry.lateral_offset < 0.0
+    # Must slow down and gently prepare right rather than counter-steering left.
+    assert res.geometry.turn_ahead_direction > 0.0
+    assert res.geometry.lateral_offset >= -0.05
 
 
 def test_bottom_blue_purple_led_glare_is_not_classified_as_off_mat_wall() -> None:
