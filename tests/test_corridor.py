@@ -267,54 +267,32 @@ def test_quadratic_wall_repulsion_is_quiet_on_straight_and_strong_near_wall() ->
     assert abs(res_mild.geometry.lateral_offset) < 0.30
 
 
-def test_turn_commitment_prevents_mid_hairpin_sign_flip_and_releases_cleanly() -> None:
-    """Mid-hairpin turn lock debounces 1-frame glitches, blocks flips, and releases cleanly."""
+def test_wall_repulsion_bounces_off_inner_border_then_immediately_follows_s_curve_left() -> None:
+    """Brief wall repulsion right must NEVER lock steering right when an S-curve bends left."""
     analyzer = DrivableCorridorAnalyzer()
     bgr, valid = _white_bev()
 
-    # Sharp right turn against a close outer wall: 1 single frame must NOT lock yet
-    # (prevents straightaway glitches from locking), 3 consecutive frames commit right (+1).
-    bin_right = np.zeros((240, 240), dtype=np.uint8)
-    cv2.line(bin_right, (60, 110), (60, 239), 255, thickness=6)
-    cv2.line(bin_right, (60, 110), (239, 110), 255, thickness=6)
-    cv2.line(bin_right, (165, 185), (165, 239), 255, thickness=6)
-    cv2.line(bin_right, (165, 185), (239, 185), 255, thickness=6)
-    res1 = analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
-    assert res1.geometry.confidence > 0.3
-    assert res1.geometry.lateral_offset > 0.50
-    assert analyzer._committed_turn_dir == 0.0
-    analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
-    analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
-    assert analyzer._committed_turn_dir == 1.0
+    # Frames 1-3: car hugs the left border -> wall repulsion nudges right (positive offset).
+    bin_close_left = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_close_left, (108, 0), (108, 239), 255, thickness=6)
+    cv2.line(bin_close_left, (216, 0), (216, 239), 255, thickness=6)
+    for _ in range(3):
+        res_bounce = analyzer.analyze(
+            bin_close_left, bgr, valid, dark_floor_gray_max=105.0
+        )
+        assert res_bounce.geometry.lateral_offset > 0.25
 
-    # Frame 4: outer wall still close ahead, but a wide pocket opens to the LEFT
-    # (simulating the entry lane behind the apex in 195604 00:13.5). Must stay right!
-    bin_flip = np.zeros((240, 240), dtype=np.uint8)
-    cv2.line(bin_flip, (0, 130), (239, 130), 255, thickness=6)
-    cv2.line(bin_flip, (175, 195), (175, 239), 255, thickness=6)
-    res2 = analyzer.analyze(bin_flip, bgr, valid, dark_floor_gray_max=105.0)
-    assert res2.geometry.confidence > 0.2
-    assert res2.geometry.lateral_offset > 0.50
-    assert res2.geometry.heading_error_rad > 0.30
-    assert analyzer._committed_turn_dir == 1.0
-
-    # Frame 5: straight corridor opens ahead -> turn lock releases cleanly.
-    bin_open = np.zeros((240, 240), dtype=np.uint8)
-    cv2.line(bin_open, (64, 0), (64, 239), 255, thickness=6)
-    cv2.line(bin_open, (176, 0), (176, 239), 255, thickness=6)
-    res3 = analyzer.analyze(bin_open, bgr, valid, dark_floor_gray_max=105.0)
-    assert res3.d_forward_ratio >= 0.55
-    assert analyzer._committed_turn_dir == 0.0
-
-    # Re-commit right after straightaway (temporal smoothing ramps in over 4 frames),
-    # then lose track (Conf=0.0) -> lock releases cleanly for recovery.
-    for _ in range(4):
-        analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
-    assert analyzer._committed_turn_dir == 1.0
-    dark_bgr = np.full((240, 240, 3), 20, dtype=np.uint8)
-    res_lost = analyzer.analyze(np.zeros((240, 240), dtype=np.uint8), dark_bgr, valid)
-    assert res_lost.geometry.confidence == 0.0
-    assert analyzer._committed_turn_dir == 0.0
+    # Frame 4: back in center of a left-bending S-curve -> must steer LEFT immediately!
+    bin_left_curve = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_left_curve, (0, 100), (180, 100), 255, thickness=6)
+    cv2.line(bin_left_curve, (180, 100), (180, 239), 255, thickness=6)
+    cv2.line(bin_left_curve, (0, 185), (72, 185), 255, thickness=6)
+    cv2.line(bin_left_curve, (72, 185), (72, 239), 255, thickness=6)
+    res_left = analyzer.analyze(
+        bin_left_curve, bgr, valid, dark_floor_gray_max=105.0
+    )
+    assert res_left.geometry.confidence > 0.3
+    assert res_left.geometry.lateral_offset < -0.25
 
 
 def test_dash_with_antialiased_grey_fringe_never_becomes_solid_wall() -> None:
