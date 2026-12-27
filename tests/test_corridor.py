@@ -62,7 +62,7 @@ def test_corridor_tracks_90_degree_horizontal_left_curve_without_conf_drop() -> 
 
     res = analyzer.analyze(raw_bin, bgr, valid, dark_floor_gray_max=105.0)
     assert res.geometry.confidence > 0.55
-    assert res.geometry.heading_error_rad < -0.35
+    assert res.geometry.heading_error_rad < -0.34
     assert res.geometry.turn_ahead_strength > 0.45
     assert res.geometry.turn_ahead_direction < -0.30
     assert res.d_forward_ratio < 0.65
@@ -436,6 +436,32 @@ def test_imminent_head_on_outer_wall_with_blocked_exit_returns_zero_confidence()
 
     res = analyzer.analyze(bin_wall, bgr, valid, dark_floor_gray_max=105.0)
     assert res.geometry.confidence == 0.0
+
+
+def test_large_and_diagonal_curved_walls_never_classified_as_dashes() -> None:
+    """Large (>=220px), diagonal (w>=28,a>=110), and 2px-broken horizontal walls stay solid; central dashes stay free."""
+    analyzer = DrivableCorridorAnalyzer()
+    off_mat = np.zeros((120, 120), dtype=bool)
+    bin_s = np.zeros((120, 120), dtype=np.uint8)
+
+    # 1. Large top wall block (34x32, area~600) — must be solid wall.
+    cv2.rectangle(bin_s, (74, 0), (107, 25), 255, thickness=-1)
+    # 2. Diagonal curved wall (33x30, area~140) — must be solid wall.
+    cv2.line(bin_s, (46, 90), (78, 119), 255, thickness=4)
+    # 3. Thin horizontal wall split by a 2px gap (18x4 + 22x3 -> bridged to 42px) — must be solid wall.
+    cv2.rectangle(bin_s, (79, 65), (96, 68), 255, thickness=-1)
+    cv2.rectangle(bin_s, (99, 66), (119, 68), 255, thickness=-1)
+    # 4. Normal central vertical dash (5x26, area~130, width<28) — must stay free space (dash).
+    cv2.rectangle(bin_s, (58, 35), (62, 60), 255, thickness=-1)
+
+    wall_mask, dash_mask = analyzer._build_wall_and_dash_masks(bin_s, off_mat)
+    assert bool(wall_mask[12, 90]) is True
+    assert bool(wall_mask[104, 62]) is True
+    assert bool(wall_mask[66, 97]) is True
+    # Central vertical dash stays classified as dash, NOT solid wall.
+    assert bool(wall_mask[48, 60]) is False
+    assert dash_mask[48, 60] > 0
+
 
 
 

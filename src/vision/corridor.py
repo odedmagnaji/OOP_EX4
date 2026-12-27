@@ -69,6 +69,7 @@ class DrivableCorridorAnalyzer:
         self._close_3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self._close_5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self._close_7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self._close_h5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1))
         self._dilate_3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
 
         # Precompute polar ray unit vectors for [-80 deg, +80 deg] in 2-deg steps.
@@ -533,6 +534,22 @@ class DrivableCorridorAnalyzer:
             empty = np.zeros_like(bin_s)
             return (off_mat_s.copy(), empty)
 
+        # Bridge 1-3px horizontal breaks ONLY between thin horizontal wall
+        # fragments (width >= 15, height <= 6) without ever touching vertical dashes.
+        init_w = stats[:, cv2.CC_STAT_WIDTH]
+        init_h = stats[:, cv2.CC_STAT_HEIGHT]
+        is_thin_horiz = (init_w >= 15) & (init_h <= 6)
+        is_thin_horiz[0] = False
+        if int(np.count_nonzero(is_thin_horiz)) >= 2:
+            horiz_only = np.where(is_thin_horiz[labels], np.uint8(255), np.uint8(0))
+            horiz_bridged = cv2.morphologyEx(
+                horiz_only, cv2.MORPH_CLOSE, self._close_h5
+            )
+            bin_work = cv2.bitwise_or(bin_s, horiz_bridged)
+            num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+                bin_work, connectivity=8
+            )
+
         widths = stats[:, cv2.CC_STAT_WIDTH]
         heights = stats[:, cv2.CC_STAT_HEIGHT]
         tops = stats[:, cv2.CC_STAT_TOP]
@@ -560,8 +577,14 @@ class DrivableCorridorAnalyzer:
             & (max_dim >= 46)
         )
 
+        # Solid walls: continuous borders (>=58px), large dark wall blobs (>=220px
+        # area), curved/diagonal wall arcs (width>=28 & area>=110, or width>=42 &
+        # area>=120), off-mat-adjacent borders, or side-edge borders. Vertical
+        # central dashes (width<=14, area~25-150) remain free space.
         is_solid = (
             (max_dim >= self._solid_min_span)
+            | (areas >= 220)
+            | ((widths >= 28) & (areas >= 110))
             | (
                 (widths >= self._solid_wide_curve_width)
                 & (areas >= self._solid_wide_curve_area)
