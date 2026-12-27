@@ -69,7 +69,7 @@ class DrivableCorridorAnalyzer:
         self._close_3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self._close_5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self._close_7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        self._close_h5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1))
+        self._close_h9 = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3))
         self._dilate_3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
 
         # Precompute polar ray unit vectors for [-80 deg, +80 deg] in 2-deg steps.
@@ -343,7 +343,11 @@ class DrivableCorridorAnalyzer:
         if combined_strength >= 0.20:
             if sharp_turn_opening:
                 ta_dir = float(np.clip(best_theta_rad / 0.75, -1.0, 1.0))
-                if abs(best_theta_rad) < 0.14:
+                if (
+                    abs(best_theta_rad) < 0.14
+                    and (best_theta_rad * turn_opening_bias) >= -0.02
+                    and (raw_offset * turn_opening_bias) >= -0.05
+                ):
                     ta_dir = float(np.clip(0.80 * turn_opening_bias, -1.0, 1.0))
             elif bend_strength > slowdown_strength and abs(bend_dir) >= 0.20:
                 # Upper-corridor bend primarily slows the car early with only a
@@ -551,16 +555,26 @@ class DrivableCorridorAnalyzer:
             empty = np.zeros_like(bin_s)
             return (off_mat_s.copy(), empty)
 
-        # Bridge 1-3px horizontal breaks ONLY between thin horizontal wall
-        # fragments (width >= 15, height <= 6) without ever touching vertical dashes.
+        # Bridge 1-7px horizontal/slightly-angled breaks ONLY between wide
+        # horizontal wall fragments (w >= 17, h <= 10, w >= 2*h) and already-solid
+        # borders without ever touching vertical dashes or short 12-15px curved dashes.
         init_w = stats[:, cv2.CC_STAT_WIDTH]
         init_h = stats[:, cv2.CC_STAT_HEIGHT]
-        is_thin_horiz = (init_w >= 15) & (init_h <= 6)
+        init_a = stats[:, cv2.CC_STAT_AREA]
+        init_max = np.maximum(init_w, init_h)
+        is_thin_horiz = (init_w >= 17) & (init_h <= 10) & (init_w >= 2 * init_h)
         is_thin_horiz[0] = False
-        if int(np.count_nonzero(is_thin_horiz)) >= 2:
-            horiz_only = np.where(is_thin_horiz[labels], np.uint8(255), np.uint8(0))
+        is_seed_wall = (
+            is_thin_horiz
+            | (init_max >= self._solid_min_span)
+            | (init_a >= 220)
+            | ((init_w >= 24) & (init_a >= 85))
+        )
+        is_seed_wall[0] = False
+        if int(np.count_nonzero(is_thin_horiz)) >= 1 and int(np.count_nonzero(is_seed_wall)) >= 2:
+            horiz_only = np.where(is_seed_wall[labels], np.uint8(255), np.uint8(0))
             horiz_bridged = cv2.morphologyEx(
-                horiz_only, cv2.MORPH_CLOSE, self._close_h5
+                horiz_only, cv2.MORPH_CLOSE, self._close_h9
             )
             bin_work = cv2.bitwise_or(bin_s, horiz_bridged)
             num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(

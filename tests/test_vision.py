@@ -120,6 +120,37 @@ class TestLaneImagePreprocessor:
         with pytest.raises(InvalidFrameError):
             preprocessor.preprocess("not_a_packet")  # type: ignore[arg-type]
 
+    def test_blackhat_luma_keeps_pink_chroma_bleed_border_and_rejects_soft_shadow(
+        self,
+    ) -> None:
+        transformer = _make_transformer(frame_size=(320, 240))
+        preprocessor = LaneImagePreprocessor(
+            transformer,
+            track_mode="dark_on_light",
+            use_blackhat_dark_filter=True,
+            min_component_area=18,
+        )
+        # Saturated pink lab mat background (BGR = [165, 115, 200]).
+        img = np.full((240, 320, 3), (165, 115, 200), dtype=np.uint8)
+
+        # 1. Thin horizontal black border with H.264 4:2:0 pink chroma bleed:
+        #    BGR = [60, 35, 115] => V=115 (>85), S=177 (>120), gray=62 (<=105).
+        img[120:124, 60:260] = (60, 35, 115)
+
+        # 2. Broad soft shadow patch on the pink mat (should be ignored by blackhat).
+        img[160:220, 40:140] = (140, 95, 170)
+
+        # 3. Bright red distractor stripe (V=210 > 150) should stay rejected.
+        img[60:64, 80:220] = (10, 10, 210)
+
+        mask = preprocessor.extract_mask(img)
+        # Horizontal chroma-bleed black border must be solidly detected.
+        assert float(np.mean(mask[121:123, 70:250] > 0)) >= 0.90
+        # Broad soft shadow must not leak into the binary mask.
+        assert int(np.count_nonzero(mask[165:215, 45:135])) == 0
+        # Bright red distractor must remain rejected.
+        assert int(np.count_nonzero(mask[59:65, 80:220])) == 0
+
 
 class TestClassicalLaneDetector:
     def test_detects_straight_lane_near_center(self) -> None:

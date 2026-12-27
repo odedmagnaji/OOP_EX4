@@ -277,7 +277,15 @@ class LaneImagePreprocessor:
                 gray, cv2.MORPH_BLACKHAT, self._blackhat_kernel_v
             )
             dark_line_contrast = np.maximum(dark_line_h, dark_line_v)
-            dark_pixel_support = (s_channel <= self._dark_s_max) | (v_channel <= 85)
+            # Use full-resolution luma (gray) alongside saturation so thin
+            # horizontal black borders on saturated colored mats (e.g. pink with
+            # H.264 4:2:0 chroma bleed inflating V and S) remain intact while
+            # bright colored distractors (V > dark_v_max + 35) stay rejected.
+            gray_support_max = max(85, self._dark_v_max - 10)
+            gray_ceiling = min(255, self._dark_v_max + 10)
+            dark_pixel_support = (s_channel <= self._dark_s_max) | (
+                gray <= gray_support_max
+            )
             # Suppress bright blue/purple car-headlight LED glare (H in [95, 160],
             # high S and V) so headlight reflections never create false dark edges.
             h_channel = hsv[:, :, 0]
@@ -289,6 +297,7 @@ class LaneImagePreprocessor:
             )
             dark_marking = (
                 (dark_line_contrast >= self._local_contrast_min)
+                & (gray <= gray_ceiling)
                 & (v_channel <= min(255, self._dark_v_max + 35))
                 & dark_pixel_support
                 & (~led_glare)

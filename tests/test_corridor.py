@@ -502,6 +502,57 @@ def test_one_sided_empty_margin_caps_speed_and_nudges_toward_border() -> None:
     assert cmd.speed <= 16.0
 
 
+def test_horizontal_wall_5px_crack_seals_without_merging_short_curved_dashes() -> None:
+    """A 5px gap between a curved solid wall and a horizontal wall fragment seals while 12-14px curved dashes stay free."""
+    analyzer = DrivableCorridorAnalyzer()
+    off_mat = np.zeros((120, 120), dtype=bool)
+    bin_s = np.zeros((120, 120), dtype=np.uint8)
+
+    # Solid curved border on the left (x=0..53, y=56..86) + 5px gap + wide horizontal
+    # wall fragment (x=59..81, w=23, h=7, w >= 2*h) -> must fuse into one solid wall.
+    cv2.line(bin_s, (0, 82), (53, 56), 255, thickness=4)
+    cv2.line(bin_s, (59, 55), (81, 52), 255, thickness=4)
+
+    # Two real short horizontal curved dashes below the wall (bbox w=13 and w=14, gap=6px)
+    # must stay classified as dashes (free space), NEVER fused into a solid wall.
+    cv2.line(bin_s, (47, 74), (55, 72), 255, thickness=3)
+    cv2.line(bin_s, (64, 68), (73, 66), 255, thickness=3)
+
+    wall_mask, dash_mask = analyzer._build_wall_and_dash_masks(bin_s, off_mat)
+    # Crack at (56, 56) and right fragment at (70, 53) must both be sealed solid wall.
+    assert bool(wall_mask[56, 56]) is True
+    assert bool(wall_mask[53, 70]) is True
+    # Real horizontal curved dashes stay free space (dash_mask > 0, wall_mask == False).
+    assert bool(wall_mask[73, 51]) is False
+    assert dash_mask[73, 51] > 0
+    assert bool(wall_mask[67, 68]) is False
+    assert dash_mask[67, 68] > 0
+
+
+def test_sharp_turn_opening_never_flips_ta_dir_opposite_to_near_heading() -> None:
+    """When near heading points left, an opposite-side opening bias must not flip ta_dir right."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+
+    # Approaching a left curve where a dead-end right pocket sits farther up-right
+    # while the immediate near-field lane + dashes angle left (matches 160557 f=256-262).
+    bin_img = np.zeros((240, 240), dtype=np.uint8)
+    # Left wall curves sharply left ahead.
+    cv2.line(bin_img, (48, 239), (48, 150), 255, thickness=6)
+    cv2.line(bin_img, (48, 150), (0, 110), 255, thickness=6)
+    # Right wall curves left closer in, forming a tight left bend.
+    cv2.line(bin_img, (160, 239), (140, 170), 255, thickness=6)
+    cv2.line(bin_img, (140, 170), (70, 105), 255, thickness=6)
+    # Near dashes angling left inside the lane.
+    cv2.line(bin_img, (112, 225), (100, 190), 255, thickness=5)
+    cv2.line(bin_img, (86, 165), (64, 140), 255, thickness=5)
+
+    res = analyzer.analyze(bin_img, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence > 0.30
+    assert res.geometry.heading_error_rad < 0.0
+    assert res.geometry.turn_ahead_direction <= 0.0
+
+
 
 
 
