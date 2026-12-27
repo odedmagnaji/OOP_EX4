@@ -422,6 +422,23 @@ def test_side_edge_clipped_borders_46px_stay_solid_and_dashes_prevent_false_conf
     assert abs(res.geometry.lateral_offset) < 0.15
 
 
+def test_imminent_head_on_outer_wall_with_blocked_exit_returns_zero_confidence() -> None:
+    """Head-on approach to a close hairpin wall with short exit ray (<62px) stops early (Conf=0)."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+
+    # Closed pocket directly in front of the bumper: outer wall at y=185 (d_forward~0.20),
+    # left border at x=50, right border at x=190 -> max side ray ~45px (<62px), no dashes.
+    bin_wall = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_wall, (50, 185), (190, 185), 255, thickness=6)
+    cv2.line(bin_wall, (50, 185), (50, 239), 255, thickness=6)
+    cv2.line(bin_wall, (190, 185), (190, 239), 255, thickness=6)
+
+    res = analyzer.analyze(bin_wall, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence == 0.0
+
+
+
 
 
 

@@ -705,19 +705,39 @@ class TestPurePursuitController:
             confidence=0.0,
             surface_on_mat=True,
         )
-        # On-mat lost frames coast up to 3 frames at 15% speed (short to prevent floor overshoot).
+        # Live pipeline disables blind forward turn_coast (turn_coast_max_frames=0)
+        # so lost frames halt immediately before crossing the outer hairpin border.
+        stopped_live = live_pid.compute_command(
+            lost_on_mat, frame_index=1, timestamp_sec=0.04
+        )
+        assert stopped_live.wheel == pytest.approx(50.0)
+        assert stopped_live.speed == pytest.approx(0.0)
+
+        # Explicitly enabled turn_coast still respects the surface_on_mat gate.
+        coasting_pid = PIDLaneController(
+            kp=26.0,
+            heading_weight=0.9,
+            min_speed=15.0,
+            max_speed=38.0,
+            turn_ahead_gain=30.0,
+            turn_coast_max_frames=3,
+            turn_coast_speed=15.0,
+        )
+        cmd_c = coasting_pid.compute_command(sharp_right, frame_index=0, timestamp_sec=0.0)
         for idx in range(1, 4):
-            c = live_pid.compute_command(lost_on_mat, frame_index=idx, timestamp_sec=idx * 0.04)
-            assert c.wheel == pytest.approx(cmd_turn.wheel)
+            c = coasting_pid.compute_command(
+                lost_on_mat, frame_index=idx, timestamp_sec=idx * 0.04
+            )
+            assert c.wheel == pytest.approx(cmd_c.wheel)
             assert c.speed == pytest.approx(15.0)
-        stopped_after_budget = live_pid.compute_command(
+        stopped_after_budget = coasting_pid.compute_command(
             lost_on_mat, frame_index=4, timestamp_sec=4 * 0.04
         )
         assert stopped_after_budget.speed == pytest.approx(0.0)
 
-        # Off-mat lost frame stops immediately (0 coast frames).
-        live_pid.reset()
-        live_pid.compute_command(sharp_right, frame_index=0, timestamp_sec=0.0)
+        # Off-mat lost frame stops immediately even when turn_coast is enabled.
+        coasting_pid.reset()
+        coasting_pid.compute_command(sharp_right, frame_index=0, timestamp_sec=0.0)
         lost_off_mat = LaneGeometry(
             centerline_points=np.empty((0, 2), dtype=np.float64),
             poly_coeffs=np.array([0.0, 0.0, 120.0], dtype=np.float64),
@@ -726,7 +746,7 @@ class TestPurePursuitController:
             confidence=0.0,
             surface_on_mat=False,
         )
-        stopped_off_mat = live_pid.compute_command(
+        stopped_off_mat = coasting_pid.compute_command(
             lost_off_mat, frame_index=1, timestamp_sec=0.04
         )
         assert stopped_off_mat.wheel == pytest.approx(50.0)

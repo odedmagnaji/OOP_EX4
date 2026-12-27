@@ -43,7 +43,7 @@ class DrivableCorridorAnalyzer:
         solid_min_span_px: int = 58,
         solid_wide_curve_width_px: int = 42,
         solid_wide_curve_area_px: int = 120,
-        wall_margin_px: float = 11.0,
+        wall_margin_px: float = 14.0,
         wall_repulsion_gain: float = 0.65,
         chroma_off_mat_dist: float = 18.0,
         dash_magnet_weight: float = 8.0,
@@ -259,6 +259,26 @@ class DrivableCorridorAnalyzer:
             bend_dir=bend_dir,
             bend_strength=bend_strength,
         )
+
+        # Imminent head-on outer-wall guard: if forward clearance is very short AND
+        # even the best side-exit ray is blocked (< 62px) with almost no dashes inside,
+        # return Conf=0.0 BEFORE the front wheels cross the black border (leaves open
+        # hairpins with ray_len >= 70px untouched).
+        if (
+            outside_dash_dir == 0.0
+            and best_ray_len < 62.0
+            and (
+                (d_forward_ratio < 0.24 and corridor_dash_px == 0)
+                or (d_forward_ratio < 0.14 and corridor_dash_px <= 25)
+            )
+        ):
+            return CorridorResult(
+                geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
+                d_forward_ratio=d_forward_ratio,
+                left_clearance_px=0.0,
+                right_clearance_px=0.0,
+                target_bev_xy=None,
+            )
 
         # Gentle temporal smoothing on near-field target (x, y) to eliminate
         # straightaway zigzag while keeping immediate response near walls or turns.
