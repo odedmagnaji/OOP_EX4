@@ -200,7 +200,14 @@ class DrivableCorridorAnalyzer:
         left_flanks, right_flanks = self._count_solid_flank_rows(
             corridor_s, solid_only_s
         )
-        no_solid_borders = left_flanks < 2 and right_flanks < 2
+        nm_y0 = max(0, int(round(0.29 * g)))
+        nm_y1 = min(g, int(round(0.96 * g)))
+        near_mid_dash_px = int(
+            np.count_nonzero(corridor_dash_mask[nm_y0:nm_y1, :])
+        )
+        no_solid_borders = (
+            left_flanks < 2 and right_flanks < 2 and near_mid_dash_px < 30
+        )
         pinned_without_dashes = (
             corridor_dash_px == 0
             and d_forward_ratio < 0.25
@@ -508,8 +515,11 @@ class DrivableCorridorAnalyzer:
 
         widths = stats[:, cv2.CC_STAT_WIDTH]
         heights = stats[:, cv2.CC_STAT_HEIGHT]
+        tops = stats[:, cv2.CC_STAT_TOP]
+        bottoms = tops + heights
         areas = stats[:, cv2.CC_STAT_AREA]
         max_dim = np.maximum(widths, heights)
+        cxs_all = centroids[:, 0]
 
         # Dilate off_mat slightly (3x3) to detect borders directly adjacent to the mat edge.
         off_mat_edge = cv2.dilate(
@@ -521,6 +531,15 @@ class DrivableCorridorAnalyzer:
             touches_off_mat[edge_labels] = True
             touches_off_mat[0] = False
 
+        # Side-edge borders exiting curves on the left/right edges can clip to 46-57px
+        # in BEV while central dashes stay strictly protected by the 58px threshold.
+        grid_h, grid_w = bin_s.shape
+        is_side_border = (
+            ((cxs_all < 34.0) | (cxs_all > float(grid_w) - 34.0))
+            & (bottoms >= grid_h - 4)
+            & (max_dim >= 46)
+        )
+
         is_solid = (
             (max_dim >= self._solid_min_span)
             | (
@@ -528,6 +547,7 @@ class DrivableCorridorAnalyzer:
                 & (areas >= self._solid_wide_curve_area)
             )
             | (touches_off_mat & (max_dim >= 20))
+            | is_side_border
         )
         is_solid[0] = False
 

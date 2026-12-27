@@ -402,6 +402,27 @@ def test_sharp_hairpin_around_inner_apex_never_flips_outward_to_dead_end_pocket(
     assert cmd.speed <= 20.0
 
 
+def test_side_edge_clipped_borders_46px_stay_solid_and_dashes_prevent_false_conf_zero() -> None:
+    """Off-center bottom borders (46-57px) stay solid walls; dashed road never drops to Conf=0."""
+    analyzer = DrivableCorridorAnalyzer()
+    pink_bgr = np.full((240, 240, 3), (175, 130, 195), dtype=np.uint8)
+    valid = np.ones((240, 240), dtype=bool)
+
+    # Left & right borders at x=36 (18px in 120p < 34) and x=204 (102px in 120p > 86),
+    # height=100px in 240p = 50px in 120p (between 46px and 58px!), touching bottom edge.
+    bin_side = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_side, (36, 140), (36, 239), 255, thickness=6)
+    cv2.line(bin_side, (204, 140), (204, 239), 255, thickness=6)
+    # Central dashes well below 58px stay free space.
+    cv2.line(bin_side, (120, 80), (120, 130), 255, thickness=6)
+    cv2.line(bin_side, (120, 160), (120, 210), 255, thickness=6)
+
+    res = analyzer.analyze(bin_side, pink_bgr, valid, dark_floor_gray_max=120.0)
+    assert res.geometry.confidence > 0.70
+    assert abs(res.geometry.lateral_offset) < 0.15
+
+
+
 
 
 

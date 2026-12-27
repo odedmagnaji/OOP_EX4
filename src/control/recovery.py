@@ -251,13 +251,13 @@ class ReverseRecoveryConfig:
         """Return a gentle, short-pulse live safety-net profile.
 
         Ignores momentary 1-3 frame dropouts (``lost_debounce_frames=4``), then
-        issues a slow (``32%``), brief (``0.40s``) opposite-steered reverse pulse
-        to pull the nose back inside the corridor without overshooting.
+        issues a slow (``32%``), brief (``0.50s``) opposite-steered reverse pulse
+        to rotate the nose cleanly inside tight hairpins without overshooting.
         """
         return cls(
             lost_debounce_frames=4,
-            pulse_duration_sec=0.40,
-            min_pulse_duration_sec=0.20,
+            pulse_duration_sec=0.50,
+            min_pulse_duration_sec=0.25,
             reverse_speed=32.0,
             centered_reverse_speed=24.0,
             reverse_steering_offset=50.0,
