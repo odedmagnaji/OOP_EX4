@@ -306,14 +306,33 @@ def test_turn_commitment_prevents_mid_hairpin_sign_flip_and_releases_cleanly() -
     assert res3.d_forward_ratio >= 0.55
     assert analyzer._committed_turn_dir == 0.0
 
-    # Re-commit right (3 frames), then lose track (Conf=0.0) -> lock releases for recovery.
-    for _ in range(3):
+    # Re-commit right after straightaway (temporal smoothing ramps in over 4 frames),
+    # then lose track (Conf=0.0) -> lock releases cleanly for recovery.
+    for _ in range(4):
         analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
     assert analyzer._committed_turn_dir == 1.0
     dark_bgr = np.full((240, 240, 3), 20, dtype=np.uint8)
     res_lost = analyzer.analyze(np.zeros((240, 240), dtype=np.uint8), dark_bgr, valid)
     assert res_lost.geometry.confidence == 0.0
     assert analyzer._committed_turn_dir == 0.0
+
+
+def test_dash_with_antialiased_grey_fringe_never_becomes_solid_wall() -> None:
+    """A near-field dash surrounded by dark grey anti-aliasing must remain free space."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+    # Add a 2px dark-grey anti-aliased halo (V=100 < 132) around a central 30px dash.
+    bgr[140:205, 114:127] = (100, 100, 100)
+
+    bin_img = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_img, (54, 0), (54, 239), 255, thickness=6)
+    cv2.line(bin_img, (186, 0), (186, 239), 255, thickness=6)
+    cv2.line(bin_img, (120, 144), (120, 200), 255, thickness=6)
+
+    res = analyzer.analyze(bin_img, bgr, valid, dark_floor_gray_max=132.0)
+    assert res.geometry.confidence > 0.70
+    assert res.d_forward_ratio > 0.80
+    assert abs(res.geometry.lateral_offset) < 0.15
 
 
 def test_out_in_out_wide_entry_biases_outside_on_hairpin_approach() -> None:

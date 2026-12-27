@@ -46,7 +46,7 @@ class DrivableCorridorAnalyzer:
         wall_margin_px: float = 11.0,
         wall_repulsion_gain: float = 0.65,
         chroma_off_mat_dist: float = 18.0,
-        dash_magnet_weight: float = 14.0,
+        dash_magnet_weight: float = 8.0,
         min_corridor_area_px: int = 220,
         max_row_step_px: int = 8,
         curve_row_step_px: int = 14,
@@ -253,29 +253,17 @@ class DrivableCorridorAnalyzer:
             committed_turn_dir=self._committed_turn_dir,
         )
 
-        # Stronger dashed-line centering on straights and gentle curves: when dashes
-        # are clearly visible inside the corridor near the lookahead row, blend
-        # target_x directly toward the dashed centerline (staying safely away from walls).
-        if (
-            corridor_dash_px >= 12
-            and d_forward_ratio >= 0.55
-            and outside_dash_dir == 0.0
-            and self._committed_turn_dir == 0.0
-        ):
-            dy0 = max(0, int(round(target_y)) - 18)
-            dy1 = min(g, int(round(target_y)) + 19)
-            band_dash = corridor_dash_mask[dy0:dy1, :] & (dist_s[dy0:dy1, :] > 6.5)
-            d_ys, d_xs = np.nonzero(band_dash)
-            if d_xs.size >= 8:
-                dash_cx = float(np.median(d_xs))
-                blended_x = 0.55 * target_x + 0.45 * dash_cx
-                ty_i = int(np.clip(round(target_y), 0, g - 1))
-                bx_i = int(np.clip(round(blended_x), 0, g - 1))
-                if dist_s[ty_i, bx_i] >= 6.5:
-                    target_x = blended_x
-                    best_theta_rad = math.atan2(
-                        target_x - float(seed_x), max(1.0, float(seed_y) - target_y)
-                    )
+        # Gentle temporal smoothing on near-field target (x, y) to eliminate
+        # frame-to-frame zigzag jitter while keeping fast corner response.
+        if self._prev_target_x is not None and self._prev_target_y is not None:
+            alpha = 0.72 if d_forward_ratio < 0.55 else 0.55
+            target_x = alpha * target_x + (1.0 - alpha) * self._prev_target_x
+            target_y = alpha * target_y + (1.0 - alpha) * self._prev_target_y
+            best_theta_rad = math.atan2(
+                target_x - float(seed_x), max(1.0, float(seed_y) - target_y)
+            )
+        self._prev_target_x = target_x
+        self._prev_target_y = target_y
 
         # Quadratic wall repulsion: zero interference near lane center, smooth
         # progressive inward push when either side gets within wall_margin_px.
@@ -331,15 +319,16 @@ class DrivableCorridorAnalyzer:
             ta_strength = combined_strength
         elif combined_strength >= 0.20:
             if bend_strength > slowdown_strength and abs(bend_dir) >= 0.20:
-                ta_dir = float(np.clip(0.75 * bend_dir, -1.0, 1.0))
-                # Gently pre-bias heading toward the upcoming hairpin bend.
+                # Upper-corridor bend primarily slows the car early with only a
+                # gentle pre-turn hint so far-field noise never triggers full-lock zigzag.
+                ta_dir = float(np.clip(0.28 * bend_dir, -0.35, 0.35))
                 if abs(heading_error_rad) < 0.22:
                     heading_error_rad = float(
-                        heading_error_rad + 0.28 * bend_dir * bend_strength
+                        heading_error_rad + 0.14 * bend_dir * bend_strength
                     )
             else:
-                ta_dir = float(np.clip(best_theta_rad / 0.85, -1.0, 1.0))
-                if abs(best_theta_rad) < 0.14:
+                ta_dir = float(np.clip(best_theta_rad / 1.05, -0.85, 0.85))
+                if abs(best_theta_rad) < 0.18:
                     ta_dir = 0.0
             ta_strength = combined_strength
         else:
@@ -352,7 +341,7 @@ class DrivableCorridorAnalyzer:
         # sign flips toward the entry road behind the apex until ahead opens up.
         if outside_dash_dir == 0.0 and d_forward_ratio < 0.48:
             if self._committed_turn_dir == 0.0:
-                if abs(lateral_offset) >= 0.60:
+                if abs(lateral_offset) >= 0.55:
                     cand_dir = math.copysign(1.0, lateral_offset)
                     if cand_dir == self._pending_commit_dir:
                         self._pending_commit_count += 1
@@ -477,8 +466,13 @@ class DrivableCorridorAnalyzer:
             track_bright = float(np.percentile(lower_v, 80))
             dark_thresh = max(dark_thresh, track_bright - 32.0)
 
-        non_marking = bin_s == 0
-        off_mat = (~valid_s) | (non_marking & (v_s < dark_thresh))
+        # Exclude 5x5 anti-aliased dark/grey fringes immediately around black
+        # lane markings from off_mat, then morphologically open (3x3) so tiny
+        # isolated dark specks never cause near-field dashes to trigger
+        # touches_off_mat and turn into solid walls.
+        marking_halo = cv2.dilate(bin_s, self._close_5, iterations=1) > 0
+        non_marking = ~marking_halo
+        off_mat = non_marking & (v_s < dark_thresh)
 
         # Detect bright blue/purple car-headlight LED glare in the lower 35% of BEV.
         b_ch = bgr_s[:, :, 0].astype(np.int16)
@@ -501,7 +495,7 @@ class DrivableCorridorAnalyzer:
         else:
             near_y = int(round(0.55 * g))
             near_valid = (
-                valid_s[near_y:, :] & (bin_s[near_y:, :] == 0) & (~led_glare[near_y:, :])
+                valid_s[near_y:, :] & non_marking[near_y:, :] & (~led_glare[near_y:, :])
             )
             near_lab = lab_s[near_y:, :][near_valid]
             if near_lab.shape[0] >= 25:
@@ -515,6 +509,15 @@ class DrivableCorridorAnalyzer:
             off_mat = off_mat | (
                 non_marking & (~led_glare) & (chroma_dist >= self._chroma_off_mat_dist)
             )
+
+        # Open dark/chroma off_mat (3x3) to remove 1px anti-aliasing speckles
+        # before combining with out-of-FOV (~valid_s).
+        off_mat = (
+            cv2.morphologyEx(
+                off_mat.astype(np.uint8) * 255, cv2.MORPH_OPEN, self._close_3
+            )
+            > 0
+        ) | (~valid_s)
 
         sy0, sy1 = int(round(0.65 * g)), int(round(0.96 * g))
         sx0, sx1 = int(round(0.25 * g)), int(round(0.75 * g))
@@ -955,9 +958,10 @@ class DrivableCorridorAnalyzer:
         best_theta = float(self._ray_angles_rad[best_idx])
         best_len = float(ray_lens[best_idx])
 
-        # Dynamic lookahead shrinks smoothly when a sharp curve/wall closes in ahead.
+        # Dynamic lookahead focused on the clean near-to-mid field (20..42px at 120p)
+        # so steering follows the immediate lane instead of chasing noisy far-field walls.
         dynamic_lookahead = float(
-            np.clip(26.0 + 34.0 * d_forward_ratio, 26.0, 58.0)
+            np.clip(20.0 + 22.0 * d_forward_ratio, 20.0, 42.0)
         )
         r_target = min(dynamic_lookahead, max(12.0, 0.78 * best_len))
         tx = float(np.clip(seed_x + math.sin(best_theta) * r_target, 0.0, float(g - 1)))
