@@ -43,10 +43,10 @@ class DrivableCorridorAnalyzer:
         solid_min_span_px: int = 58,
         solid_wide_curve_width_px: int = 42,
         solid_wide_curve_area_px: int = 120,
-        wall_margin_px: float = 14.0,
+        wall_margin_px: float = 11.0,
         wall_repulsion_gain: float = 0.65,
         chroma_off_mat_dist: float = 18.0,
-        dash_magnet_weight: float = 8.0,
+        dash_magnet_weight: float = 4.0,
         min_corridor_area_px: int = 220,
         max_row_step_px: int = 8,
         curve_row_step_px: int = 14,
@@ -262,15 +262,17 @@ class DrivableCorridorAnalyzer:
         )
 
         # Imminent head-on outer-wall guard: if forward clearance is very short AND
-        # even the best side-exit ray is blocked (< 62px) with almost no dashes inside,
-        # return Conf=0.0 BEFORE the front wheels cross the black border (leaves open
-        # hairpins with ray_len >= 70px untouched).
-        if (
-            outside_dash_dir == 0.0
-            and best_ray_len < 62.0
-            and (
-                (d_forward_ratio < 0.24 and corridor_dash_px == 0)
-                or (d_forward_ratio < 0.14 and corridor_dash_px <= 25)
+        # even the best side-exit ray is blocked (< 52px regardless of dashes, or
+        # < 62px with low dashes), return Conf=0.0 BEFORE the front wheels cross the
+        # black border (leaves open hairpins with ray_len >= 70px untouched).
+        if outside_dash_dir == 0.0 and (
+            (d_forward_ratio < 0.18 and best_ray_len < 52.0)
+            or (
+                best_ray_len < 62.0
+                and (
+                    (d_forward_ratio < 0.24 and corridor_dash_px == 0)
+                    or (d_forward_ratio < 0.14 and corridor_dash_px <= 25)
+                )
             )
         ):
             return CorridorResult(
@@ -578,13 +580,13 @@ class DrivableCorridorAnalyzer:
         )
 
         # Solid walls: continuous borders (>=58px), large dark wall blobs (>=220px
-        # area), curved/diagonal wall arcs (width>=28 & area>=110, or width>=42 &
+        # area), curved/diagonal wall arcs (width>=24 & area>=85, or width>=42 &
         # area>=120), off-mat-adjacent borders, or side-edge borders. Vertical
         # central dashes (width<=14, area~25-150) remain free space.
         is_solid = (
             (max_dim >= self._solid_min_span)
             | (areas >= 220)
-            | ((widths >= 28) & (areas >= 110))
+            | ((widths >= 24) & (areas >= 85))
             | (
                 (widths >= self._solid_wide_curve_width)
                 & (areas >= self._solid_wide_curve_area)

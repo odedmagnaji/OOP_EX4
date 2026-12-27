@@ -446,21 +446,40 @@ def test_large_and_diagonal_curved_walls_never_classified_as_dashes() -> None:
 
     # 1. Large top wall block (34x32, area~600) — must be solid wall.
     cv2.rectangle(bin_s, (74, 0), (107, 25), 255, thickness=-1)
-    # 2. Diagonal curved wall (33x30, area~140) — must be solid wall.
-    cv2.line(bin_s, (46, 90), (78, 119), 255, thickness=4)
+    # 2. Diagonal curved wall (26x24, area~100 -> w>=24 & a>=85) — must be solid wall.
+    cv2.line(bin_s, (46, 94), (71, 117), 255, thickness=4)
     # 3. Thin horizontal wall split by a 2px gap (18x4 + 22x3 -> bridged to 42px) — must be solid wall.
     cv2.rectangle(bin_s, (79, 65), (96, 68), 255, thickness=-1)
     cv2.rectangle(bin_s, (99, 66), (119, 68), 255, thickness=-1)
-    # 4. Normal central vertical dash (5x26, area~130, width<28) — must stay free space (dash).
+    # 4. Normal central vertical dash (5x26, area~130, width<24) — must stay free space (dash).
     cv2.rectangle(bin_s, (58, 35), (62, 60), 255, thickness=-1)
 
     wall_mask, dash_mask = analyzer._build_wall_and_dash_masks(bin_s, off_mat)
     assert bool(wall_mask[12, 90]) is True
-    assert bool(wall_mask[104, 62]) is True
+    assert bool(wall_mask[105, 58]) is True
     assert bool(wall_mask[66, 97]) is True
     # Central vertical dash stays classified as dash, NOT solid wall.
     assert bool(wall_mask[48, 60]) is False
     assert dash_mask[48, 60] > 0
+
+
+def test_head_on_outer_wall_stops_early_even_with_nearby_dashes() -> None:
+    """When d_forward < 0.18 and best_ray_len < 52, Conf=0.0 triggers even with dashes inside."""
+    analyzer = DrivableCorridorAnalyzer()
+    bgr, valid = _white_bev()
+
+    # Very close horizontal outer wall at y=198 (d_forward~0.14) flanked by walls at x=54..186
+    # (max ray ~42px < 52px), WITH horizontal dashes directly below the wall.
+    bin_wall = np.zeros((240, 240), dtype=np.uint8)
+    cv2.line(bin_wall, (54, 198), (186, 198), 255, thickness=6)
+    cv2.line(bin_wall, (54, 198), (54, 239), 255, thickness=6)
+    cv2.line(bin_wall, (186, 198), (186, 239), 255, thickness=6)
+    cv2.line(bin_wall, (90, 222), (108, 222), 255, thickness=5)
+    cv2.line(bin_wall, (132, 222), (150, 222), 255, thickness=5)
+
+    res = analyzer.analyze(bin_wall, bgr, valid, dark_floor_gray_max=105.0)
+    assert res.geometry.confidence == 0.0
+
 
 
 
