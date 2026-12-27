@@ -268,11 +268,12 @@ def test_quadratic_wall_repulsion_is_quiet_on_straight_and_strong_near_wall() ->
 
 
 def test_turn_commitment_prevents_mid_hairpin_sign_flip_and_releases_cleanly() -> None:
-    """Mid-hairpin turn lock blocks sudden sign flips and releases on open road or Conf=0."""
+    """Mid-hairpin turn lock debounces 1-frame glitches, blocks flips, and releases cleanly."""
     analyzer = DrivableCorridorAnalyzer()
     bgr, valid = _white_bev()
 
-    # Frame 1: sharp right turn against a close outer wall -> commits right (+1).
+    # Sharp right turn against a close outer wall: 1 single frame must NOT lock yet
+    # (prevents straightaway glitches from locking), 3 consecutive frames commit right (+1).
     bin_right = np.zeros((240, 240), dtype=np.uint8)
     cv2.line(bin_right, (60, 110), (60, 239), 255, thickness=6)
     cv2.line(bin_right, (60, 110), (239, 110), 255, thickness=6)
@@ -281,9 +282,12 @@ def test_turn_commitment_prevents_mid_hairpin_sign_flip_and_releases_cleanly() -
     res1 = analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
     assert res1.geometry.confidence > 0.3
     assert res1.geometry.lateral_offset > 0.50
+    assert analyzer._committed_turn_dir == 0.0
+    analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
+    analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
     assert analyzer._committed_turn_dir == 1.0
 
-    # Frame 2: outer wall still close ahead, but a wide pocket opens to the LEFT
+    # Frame 4: outer wall still close ahead, but a wide pocket opens to the LEFT
     # (simulating the entry lane behind the apex in 195604 00:13.5). Must stay right!
     bin_flip = np.zeros((240, 240), dtype=np.uint8)
     cv2.line(bin_flip, (0, 130), (239, 130), 255, thickness=6)
@@ -294,7 +298,7 @@ def test_turn_commitment_prevents_mid_hairpin_sign_flip_and_releases_cleanly() -
     assert res2.geometry.heading_error_rad > 0.30
     assert analyzer._committed_turn_dir == 1.0
 
-    # Frame 3: straight corridor opens ahead -> turn lock releases cleanly.
+    # Frame 5: straight corridor opens ahead -> turn lock releases cleanly.
     bin_open = np.zeros((240, 240), dtype=np.uint8)
     cv2.line(bin_open, (64, 0), (64, 239), 255, thickness=6)
     cv2.line(bin_open, (176, 0), (176, 239), 255, thickness=6)
@@ -302,8 +306,9 @@ def test_turn_commitment_prevents_mid_hairpin_sign_flip_and_releases_cleanly() -
     assert res3.d_forward_ratio >= 0.55
     assert analyzer._committed_turn_dir == 0.0
 
-    # Frame 4: re-commit right, then lose track (Conf=0.0) -> lock releases for recovery.
-    analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
+    # Re-commit right (3 frames), then lose track (Conf=0.0) -> lock releases for recovery.
+    for _ in range(3):
+        analyzer.analyze(bin_right, bgr, valid, dark_floor_gray_max=105.0)
     assert analyzer._committed_turn_dir == 1.0
     dark_bgr = np.full((240, 240, 3), 20, dtype=np.uint8)
     res_lost = analyzer.analyze(np.zeros((240, 240), dtype=np.uint8), dark_bgr, valid)

@@ -184,7 +184,7 @@ class ClassicalLaneDetector(LaneDetector):
         *,
         sample_count: int = 8,
         min_threshold: float = 85.0,
-        max_threshold: float = 115.0,
+        max_threshold: float = 132.0,
     ) -> bool:
         """Sample road-surface V brightness and Lab color during Preview.
 

@@ -90,6 +90,8 @@ class DrivableCorridorAnalyzer:
         self._prev_target_y: float | None = None
         self._committed_turn_dir: float = 0.0
         self._commit_frames: int = 0
+        self._pending_commit_dir: float = 0.0
+        self._pending_commit_count: int = 0
 
     def reset(self) -> None:
         """Clear temporal smoothing and turn-commitment state."""
@@ -97,6 +99,8 @@ class DrivableCorridorAnalyzer:
         self._prev_target_y = None
         self._committed_turn_dir = 0.0
         self._commit_frames = 0
+        self._pending_commit_dir = 0.0
+        self._pending_commit_count = 0
 
     def analyze(
         self,
@@ -207,13 +211,18 @@ class DrivableCorridorAnalyzer:
         # border and the off-mat floor (no dashes inside, d_forward < 0.22): return
         # Conf=0.0 so turn_coast / reverse recovery pulls back into the track instead
         # of steering along the bristol margin onto the floor.
-        if (
+        # Reject off-mat floor or thin white-bristol margin slivers squeezed between
+        # the outer black border and off-mat floor: return Conf=0.0 so turn_coast /
+        # reverse recovery pulls back into the track instead of driving on the floor.
+        if (not surface_on_mat and d_forward_ratio < 0.15) or (
             d_forward_ratio < 0.22
             and corridor_dash_px == 0
             and self._is_sliver_against_off_mat(corridor_s, off_mat_s)
         ):
             self._committed_turn_dir = 0.0
             self._commit_frames = 0
+            self._pending_commit_dir = 0.0
+            self._pending_commit_count = 0
             return CorridorResult(
                 geometry=self._empty_geometry(orig_w, surface_on_mat=surface_on_mat),
                 d_forward_ratio=d_forward_ratio,
@@ -223,9 +232,11 @@ class DrivableCorridorAnalyzer:
             )
 
         # Release turn commitment once the road straight ahead genuinely opens up.
-        if self._committed_turn_dir != 0.0 and d_forward_ratio >= 0.55:
+        if d_forward_ratio >= 0.55:
             self._committed_turn_dir = 0.0
             self._commit_frames = 0
+            self._pending_commit_dir = 0.0
+            self._pending_commit_count = 0
 
         left_clear, right_clear = self._compute_side_clearances(
             corridor_s, seed_x, seed_y
@@ -335,14 +346,25 @@ class DrivableCorridorAnalyzer:
             ta_dir = 0.0
             ta_strength = 0.0
 
-        # Turn Commitment / Anti-Flip: once committed to a sharp turn against an
-        # outer wall (d_forward < 0.52), forbid sudden sign flips toward the road
-        # behind the apex until the corridor genuinely opens up ahead.
-        if outside_dash_dir == 0.0 and d_forward_ratio < 0.52:
+        # Turn Commitment / Anti-Flip: require 3 consecutive frames of sharp turn
+        # against a close outer wall (d_forward < 0.48) before locking so a 1-frame
+        # glitch on a straightaway never locks steering; once locked, forbid sudden
+        # sign flips toward the entry road behind the apex until ahead opens up.
+        if outside_dash_dir == 0.0 and d_forward_ratio < 0.48:
             if self._committed_turn_dir == 0.0:
-                if abs(lateral_offset) >= 0.55:
-                    self._committed_turn_dir = math.copysign(1.0, lateral_offset)
-                    self._commit_frames = 1
+                if abs(lateral_offset) >= 0.60:
+                    cand_dir = math.copysign(1.0, lateral_offset)
+                    if cand_dir == self._pending_commit_dir:
+                        self._pending_commit_count += 1
+                    else:
+                        self._pending_commit_dir = cand_dir
+                        self._pending_commit_count = 1
+                    if self._pending_commit_count >= 3:
+                        self._committed_turn_dir = cand_dir
+                        self._commit_frames = 1
+                else:
+                    self._pending_commit_dir = 0.0
+                    self._pending_commit_count = 0
             else:
                 self._commit_frames += 1
                 if lateral_offset * self._committed_turn_dir < 0.15:
@@ -354,6 +376,9 @@ class DrivableCorridorAnalyzer:
                     )
                     ta_dir = float(0.85 * self._committed_turn_dir)
                     ta_strength = max(ta_strength, 0.85)
+        elif self._committed_turn_dir == 0.0:
+            self._pending_commit_dir = 0.0
+            self._pending_commit_count = 0
 
         # Empty-bristol guard: if the flooded region has no dashes inside while a
         # clear dashed centerline runs immediately outside one border wall, slow to
