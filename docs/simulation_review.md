@@ -41,14 +41,14 @@ This document evaluates candidate simulation approaches against the physical set
 
 To achieve maximum fidelity to the physical FPV video while preserving simplicity (**KISS**), testability (`pytest`), and cross-platform execution in `.venv`, we construct a dedicated **Vectorized FPV Simulator** behind our `FrameSource` and `VehicleActuator` interfaces:
 
-1. **Track Representation (`TrackMap`)**:
-   - Models a closed multi-turn racing circuit matching the physical mat layout (straights, 90°/180° curves, dark track surface, white lane borders, dashed centerline/markers, and colored corner curbs).
+1. **Track Representation (`RaceTrackMap`)**:
+   - Models closed multi-turn racing circuits matching both the standard FPV track and physical indoor mat layouts (`lab_pink`, `lab_white_1`, `lab_white_2` with straights, 90°/180° curves, solid borders, dashed centerlines, and visual distractors).
    - Provides exact ground-truth lateral error, lap progress, lap counting, and off-track boundary checking.
 2. **Vehicle Physics (`BicycleKinematicsModel`)**:
-   - Translates `wheel` (`0–100%`, centered at `50%`) and `speed` (`0–100%`) into realistic mini RC steering curvature, wheelbase dynamics, and smooth speed response (including optional latency/inertia to mimic the real RC car).
-3. **Perspective FPV Rendering (`FPVCameraProjector`)**:
+   - Translates `wheel` (`0–100%`, centered at `50%`) and `speed` (`0–100%`) into realistic mini RC steering curvature, wheelbase dynamics, and smooth speed response (including optional FIFO latency to mimic the real RC car).
+3. **Perspective FPV Rendering (`FPVCameraRenderer`)**:
    - Uses vectorized `numpy` coordinate grids (`np.meshgrid`) and inverse-homography ray-plane projection to render the 2D track surface into a realistic **low-angle FPV camera image** with configurable camera height, pitch angle, horizontal FOV, horizon line, and optional lighting/motion noise.
-   - Because the projection geometry matches the physical camera mount, the exact same `PerspectiveTransformer` and `VectorizedLaneDetector` work seamlessly across both simulation and real FPV videos.
+   - Because the projection geometry matches the physical camera mount, the exact same `PerspectiveTransformer` and `ClassicalLaneDetector` work seamlessly across both simulation and real FPV videos.
 
 ### Extensibility
-Because the simulator implements `FrameSource` and `VehicleActuator`, an external simulator adapter (e.g., DonkeyCar Unity TCP bridge) can be added later without modifying `AutonomousRaceEngine`, `VectorizedLaneDetector`, or `PIDSteeringController`.
+Because `FPVSimulator` implements `FrameSource` and `VehicleActuator`, an external simulator adapter (e.g., DonkeyCar Unity TCP bridge) can be added later without modifying `RaceEngine`, `ClassicalLaneDetector`, or `PIDLaneController`.
