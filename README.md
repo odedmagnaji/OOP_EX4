@@ -1,5 +1,12 @@
 # Ex4: The Amazing Race — Real-Time Autonomous Control of Mini RC Cars
 
+<p align="center">
+  <img src="docs/demo_autonomous_run.gif" alt="Autonomous FPV RC Car Live Corridor & HUD Demo" width="640">
+</p>
+<p align="center">
+  <em>Live autonomous FPV run (4 laps in 60s) — real-time Bird's-Eye View drivable corridor, yellow centerline, target tracking, and steering/throttle HUD.</em>
+</p>
+
 ## Problem Definition
 Given a real-time First-Person View (FPV) video stream from a mini RC car, design and implement an end-to-end autonomous driving framework capable of completing as many racing laps as possible within **1 minute** without leaving the lane (minimum pass criterion: **at least 1 full loop under 1 minute**).
 
