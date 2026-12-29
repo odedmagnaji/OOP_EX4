@@ -161,7 +161,6 @@ Current status: **363 passed** (zero failures).
     - **Completed laps**: **3 full laps + ~60% of Lap 4 (`~3.6 laps`)** (~`16 s/lap`) in **`60.00 s`** (clean automatic stop at 60 s).
     - **Lane keeping**: **0 off-track excursions**, **0 stops**, **0 reverse pulses** (`1,317` recorded frames, `21.9` effective FPS, `mean speed = 16.5%`, `max speed = 37.4%`).
     - **Artifacts (Google Drive, Anyone with the link)**: [Folder](https://drive.google.com/drive/folders/1rRE9oUn3PVpTuNqVqmeIO3xmWAUkeCrr) · [original.mp4](https://drive.google.com/file/d/1SbWOD0u6PfdsBFkGHddDJ9ncbHCrrEzn/view?usp=sharing) · [overlay.mp4](https://drive.google.com/file/d/1fx9yRKe2n9Zl0SMu5GK77zM-LUy2V9eX/view?usp=sharing) · [telemetry.csv](https://drive.google.com/file/d/1Y4-ZuHcYURKAdy6EnD-Px6vFWfBiJ7zu/view?usp=sharing) · [IMG_0995.MOV (Top-Down)](https://drive.google.com/file/d/1HtqSUUPUB6ZRw0vBVDab2Ks-ZweJxsRV/view?usp=drivesdk).
-  - **In-class recorded demo**: *TBD (to be added after the live classroom demonstration).*
 
 ### Live Classroom Demo Checklist
 1. Plug the laptop into **AC power** (High Performance power mode) to keep frame `Age` low (`~25–45 ms`).
